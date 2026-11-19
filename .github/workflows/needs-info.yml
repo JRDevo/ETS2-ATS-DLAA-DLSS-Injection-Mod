@@ -5,6 +5,9 @@
 #   - day 7 without an answer                -> ONE friendly reminder that tags the reporter (asks for the log when
 #                                               "needs-logs" is on, else to test the fix / answer the question)
 #   - day 14 without an answer               -> closed as "not planned", with a friendly note that a reply opens it again
+#     (while "needs-logs" is on: reminder on day 3, close on day 7; a report without a log can't be worked on)
+#   - title starts with "[Discussion]"       -> the bot does nothing at all (no labels added or removed, no reminder,
+#                                               no close): the maintainer manages these by hand
 #   - an issue is closed (by anyone)         -> "needs-info", "needs-logs" and "stale" are removed: nobody waits any more
 #     (a maintainer's "comment and close" is seen as closed, so it never gets "needs-info")
 # "Without an answer" counts from the last maintainer comment or the last time "needs-info" was added, whichever is later.
@@ -38,6 +41,8 @@ jobs:
             const MARK_REMIND = '<!-- needs-info-reminder -->';
             const MARK_CLOSE = '<!-- needs-info-close -->';
             const DAY = 24 * 3600 * 1000, REMIND_DAYS = 7, CLOSE_DAYS = 14;
+            const LOG_REMIND_DAYS = 3, LOG_CLOSE_DAYS = 7;  // faster while "needs-logs" is on
+            const isDiscussion = i => /^\s*\[discussion\]/i.test((i && i.title) || '');
             const HOWTO = `https://github.com/${owner}/${repo}#reporting-a-problem-what-to-upload`;
             const isMaint = c => MAINT.includes(c.author_association);
             const LOG_RE = [                                // the same test as needs-logs.yml
@@ -79,6 +84,7 @@ jobs:
             // ---- an issue closed: nobody is waiting any more ----
             if (context.eventName === 'issues') {
               const issue = context.payload.issue, labels = labelsOf(issue);
+              if (isDiscussion(issue)) { core.info(`#${issue.number}: [Discussion] -> left alone`); return; }
               for (const name of ['needs-info', 'needs-logs', 'stale'])
                 if (labels.includes(name)) await removeLabel(issue.number, name);
               core.info(`#${issue.number}: closed -> waiting labels removed`);
@@ -91,6 +97,7 @@ jobs:
               if (isBot(c.user)) return;
               // the live issue, not the event's copy: "comment and close" closes it before this run starts
               const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number: context.issue.number });
+              if (isDiscussion(issue)) { core.info(`#${issue.number}: [Discussion] -> left alone`); return; }
               if (isMaint(c)) {
                 if (issue.state !== 'open') return;
                 if (!reporter(issue)) { core.info(`#${issue.number}: maintainer's own issue, no reporter -> not waiting`); return; }
@@ -111,6 +118,7 @@ jobs:
             for (const issue of issues) {
               if (issue.pull_request) continue;
               const n = issue.number, labels = labelsOf(issue);
+              if (isDiscussion(issue)) { core.info(`#${n}: [Discussion] -> left alone`); continue; }
               const who = reporter(issue);
               if (!who) { core.info(`#${n}: maintainer's own issue, no reporter -> skipped`); continue; }
               const comments = await listComments(n);
@@ -131,12 +139,16 @@ jobs:
               const days = (now - start) / DAY;
               const reminded = comments.some(c => isBot(c.user) && c.body && c.body.includes(MARK_REMIND) &&
                                                   Date.parse(c.created_at) > start);
-              if (days >= CLOSE_DAYS) {
+              const remindDays = needLog ? LOG_REMIND_DAYS : REMIND_DAYS;
+              const closeDays = needLog ? LOG_CLOSE_DAYS : CLOSE_DAYS;
+              if (days >= closeDays) {
+                const why = needLog ? 'there is no log after a week, and without it I cannot find the cause'
+                                    : 'it has been quiet for 2 weeks';
                 await github.rest.issues.createComment({ owner, repo, issue_number: n, body: MARK_CLOSE + `
-            Hi @${who}, I'm closing this for now because it has been quiet for 2 weeks. No problem at all! If it still happens, just comment here${needLog ? ' with your `dlaa_inject.log` and `dlaa.ini`' : ''} and it opens again. Thanks for reporting it!` });
+            Hi @${who}, I'm closing this for now because ${why}. No problem at all! If it still happens, just comment here${needLog ? ' with your `dlaa_inject.log` and `dlaa.ini`' : ''} and it opens again. Thanks for reporting it!` });
                 await github.rest.issues.update({ owner, repo, issue_number: n, state: 'closed', state_reason: 'not_planned' });
                 core.info(`#${n}: closed after ${days.toFixed(1)} days`);
-              } else if (days >= REMIND_DAYS && !reminded) {
+              } else if (days >= remindDays && !reminded) {
                 const ask = needLog
                   ? `Hi @${who}, thanks for opening this issue! To find out what happens, I need your \`dlaa_inject.log\` and \`dlaa.ini\`. The steps are in [Reporting a problem (what to upload)](${HOWTO}): set \`log_level = 4\` in \`dlaa.ini\`, play 1 to 2 minutes where the problem shows, quit the game, and drag both files into a comment here.
 
@@ -147,7 +159,7 @@ jobs:
                 await github.rest.issues.createComment({ owner, repo, issue_number: n, body: MARK_REMIND + `
             ${ask}
 
-            (If there is no answer, this issue closes in 7 days. You can always reopen it by commenting.)` });
+            (If there is no answer, this issue closes in ${closeDays - remindDays} days. You can always reopen it by commenting.)` });
                 core.info(`#${n}: reminder after ${days.toFixed(1)} days`);
               } else {
                 core.info(`#${n}: waiting ${days.toFixed(1)} days${reminded ? ' (reminded)' : ''}`);
