@@ -10,6 +10,8 @@
 # "DLAA injector v... loaded" line.
 # Feature requests and pull requests are not checked. On an issue the maintainer opened (moved from Discussions) the bot
 # never asks, but it still removes "needs-logs" once a log is there.
+# An issue whose title starts with "[Discussion]" is never touched (no labels added or removed, no comment).
+# Without a log, needs-info.yml reminds on day 3 and closes on day 7 (an issue that waits for anything else: 7 / 14).
 name: Needs-logs check
 
 on:
@@ -42,6 +44,7 @@ jobs:
             const { owner, repo } = context.repo;
 
             async function check(issue) {
+              if (/^\s*\[discussion\]/i.test(issue.title || '')) { core.info(`#${issue.number}: [Discussion] -> left alone`); return; }
               const labels = issue.labels.map(l => typeof l === 'string' ? l : l.name);
               const isBug = labels.includes('bug') || /^\s*\[bug\]/i.test(issue.title);
               if (!isBug || issue.pull_request || issue.state !== 'open') return;
@@ -85,7 +88,9 @@ jobs:
             3. Quit the game.
             4. Drag \`dlaa_inject.log\` and \`dlaa.ini\` into a comment here. (Attach them as files; please do not paste the text.)
 
-            If there is no \`dlaa_inject.log\` at all, just tell me: then the mod did not load, and that is useful to know too. Thanks!` });
+            If there is no \`dlaa_inject.log\` at all, just tell me: then the mod did not load, and that is useful to know too. Thanks!
+
+            (Without a log I can't find the cause, so this issue closes after 7 days without one. A comment with the log opens it again.)` });
               core.info(`#${n}: no log, labelled and asked`);
             }
 
