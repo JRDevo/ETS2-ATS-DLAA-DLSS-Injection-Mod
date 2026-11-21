@@ -340,6 +340,10 @@ public:
     // phase 91: how many times any unit's rect moved (Run's "rect moved" path; render thread). inject.cpp's Mix scissor (the
     // re-issued tonemap drawn only inside the DLAA rects) draws full for one frame after a change.
     static uint32_t RectMoves() { return s_rectMoves; }
+    // phase 117 (dlaa.ini dlaa_area_gaze): true = a moved rect (same size, at least half overlap per axis) keeps the unit's history:
+    // Run adds the origin delta to its MVs instead of resetting (the area follows the eyes every frame). Process-wide, render thread.
+    static void SetMoveKeep(bool on) { s_moveKeep = on; }
+    uint64_t KeptMoves() const { return m_keptMoves; }   // Runs whose rect moved with the history kept (log)
     static void SetFeather(int f) { s_feather = f < 0 ? 0 : (f > 512 ? 512 : f); }
     static int  Feather() { return s_feather; }
     // phase 49 GLOW BIAS MASK strength, % 0..100 (dlaa.ini dlss_bias_mask, live from the menu; 0 = off: NGX gets no mask, the
@@ -528,6 +532,7 @@ private:
     static bool                                       s_sharpLuma;    // phase 104: RCAS brightness-only
     static int                                        s_area;         // v0.6.4 dlaa_area (kAreaMin..100; phase 15: 20..100; now 10..100)
     static uint32_t                                   s_rectMoves;    // phase 91: RectMoves()
+    static bool                                       s_moveKeep;     // phase 117: SetMoveKeep
     static int                                        s_feather;      // v0.6.4 dlaa_area_feather (0..512 px)
     static bool                                       s_hdrLinear;    // v0.8.0 dlaa.ini dlss_hdr (IsHDR for HDR units)
     static int                                        s_biasPct;      // phase 49 dlaa.ini dlss_bias_mask (0..100 %)
@@ -565,6 +570,7 @@ private:
     bool                                              m_mbTexFailed = false;  // scratch creation failed at m_mbW x m_mbH
     bool                                              m_mbLogged = false;     // first blurred Run logged
     uint64_t                                          m_mbRuns = 0;
+    uint64_t                                          m_keptMoves = 0;   // phase 117: KeptMoves
     // ---- phase 81 outside AA (OaaInPlace / OaaArm + OaaDrawBands) ----
     static int                                        s_oaaMode;      // dlaa.ini outside_aa (0..2, default 2)
     static int                                        s_oaaSignX, s_oaaSignY;   // jitter_sign_x / _y (+1 / -1)

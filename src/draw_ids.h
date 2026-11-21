@@ -194,7 +194,11 @@ inline void NoteCb(void* c, UINT s, UINT n, ID3D11Buffer* const* b, const UINT* 
 }
 inline void NoteSmp(void* c, UINT s, UINT n, ID3D11SamplerState* const* p) { if (g_armed.load(std::memory_order_relaxed)) NoteSmpSlow(c, s, n, p); }
 inline void NoteRs(void* c, ID3D11RasterizerState* rs) { if (g_armed.load(std::memory_order_relaxed)) NoteRsSlow(c, rs); }
-inline void Invalidate(void* c, int why) { if (g_armed.load(std::memory_order_relaxed)) InvalidateSlow(c, why); }
+extern std::atomic<uint32_t> g_rsGen;
+inline void BumpRs() { g_rsGen.fetch_add(1u, std::memory_order_relaxed); }
+// phase 118: a whole-state call (ClearState / ExecuteCommandList / SwapDeviceContextState) changes the viewports too -- the cache
+// generation moves whether or not the shadow is armed
+inline void Invalidate(void* c, int why) { BumpRs(); if (g_armed.load(std::memory_order_relaxed)) InvalidateSlow(c, why); }
 // ---- phase 93: the PS / OM bank (see 14. in the header comment) ----
 enum PsField : int { kPFPs = 0, kPFCb, kPFSmp, kPFDss, kPFBs, kPsFieldN };
 constexpr int kPsCbN = 4, kPsSmpN = 8;           // = DrawIdRecord::kPsCb / kPsSmp (static_assert in draw_ids.cpp)
@@ -228,6 +232,13 @@ void SetAlias(void* ctx);
 // at `idx` with `expect` (inject.cpp: the function bodies MinHook detoured; the harness: its patch functions); any difference =
 // a Set could bypass the hooks -> the shadow is dropped and that Record reads the getters (counted, logged).
 void SetHookTargets(const int* idx, void* const* expect, int n);
+// phase 118 (CPU audit) VIEWPORT / SCISSOR CACHE: every viewport or scissor set that can reach the tracked context bumps g_rsGen
+// (hkRSSetViewports / hkRSSetScissorRects at entry, the mod's direct trampoline calls, the replay, Drop / FrameStart). Record copies
+// the last getter result while the generation is unchanged instead of RSGetViewports + RSGetScissorRects per draw. Only once
+// SetRsTracked(true) (both hooks in and on the liveness list); did_shadow_verify checks the cache against the getters too.
+void SetRsTracked(bool on);
+uint64_t RsCacheHits();                          // records that took the cached viewport / scissors (log)
+uint64_t RsCacheMismatch();                      // verify: cache != getters (should stay 0)
 void Drop(int why);                              // pass boundary: the owner thread releases now, another thread only marks it
 void FrameStart();                               // any thread: dropped at the next use + the verify fallback of the frame ends
 void Shutdown();                                 // the owner (harness / device change on the render thread): release everything
@@ -527,6 +538,9 @@ private:
     static bool CapturePsShadow(ID3D11DeviceContext1* ctx, PsState& p, const PsState* prev);
     void OwnAllPs(int i);                        // phase 93: draw i takes a reference on every PS pointer it names (see OwnAll)
     uint8_t m_nextGs = 0;                        // phase 64: SetNextGs
+    bool     m_jitValid = false;                 // phase 118: Record's jitter-fraction memo (viewport origin bits -> Key::jit)
+    uint32_t m_jitBx = 0, m_jitBy = 0;
+    UINT     m_jitK = 0;
     struct State;                                // per-draw captured state (draw_ids.cpp)
     // phase 35: fills the IA / VS / RS part of `s` from DidShadow (+ the always-read fields); false = not available (the caller
     // reads everything through the getters). prev = the record's previous unreleased draw (null: none)

@@ -781,6 +781,13 @@ log_level = 1
 # blend ramp (px, 0..512) from the raw frame to the DLAA result at the rect edges inside the image; 0 = hard edge
 # (render px; with DLSS upscaling it is scaled to output px per axis)
 # dlaa_area_feather = 96
+# Phase 117 (VR): 1 = the DLAA area rect follows your eyes (headsets with an eye tracker: Quest Pro, Pimax Crystal, Varjo,
+# Bigscreen Beyond 2e ...). It stays put while you look inside its inner half and slides along when you look further out; the
+# DLSS history is kept across the moves. Without an eye tracker the rect stays at the lens centre. Menu row "DLAA area follows
+# eyes" (Picture). The OpenXR eye gaze extension is asked for at the game's start: switched on later = save and restart.
+# dlaa_area_gaze = 0
+# Phase 117b (debug): 1 = a thin red frame on each eye's DLAA area rect (to see where it is / that it moves). dlaa.ini only.
+# dlaa_area_outline = 0
 # Phase 81: what OUTSIDE the DLAA area rect looks like (only while dlaa_area is below 100). The mod's sub-pixel jitter moves the
 # whole picture every frame; inside the rect DLAA / DLSS takes it out, outside it the raw frame used to shake with it (thin dark
 # railings, gantries and lamp heads against the sky flickered more than in the game without the mod).

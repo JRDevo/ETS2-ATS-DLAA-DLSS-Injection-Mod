@@ -4540,3 +4540,55 @@ checks the first and the VR one); `census-legend-fixoff.png` shows the new line.
 
 Not verified in the game: the third line's legibility in the headset; that a Picture preset **Off** drive shows no flashes for
 covered objects and the right count.
+
+### Phase 117: the DLAA area follows the eyes (dlaa_area_gaze) + 117b red outline
+
+The user picked this over a full quad-view build (QUAD_VIEW_PLAN.md: no fps gain on the CPU-bound open road). VR only.
+
+- **Centre** (`inject.cpp` `DlaaAreaCentre`): one value per eye per Present -- the optical centre (`g_optC`) when off / unknown /
+  flat / area 100, else a box centre DRAGGED by the gaze: it stays while the gaze is within `kAreaGazeDead` (0.5) of the box's half
+  size, and moves just enough to keep the gaze at that edge beyond (no jumps), clamped so the box stays inside the image. The gaze is
+  read through `VrsGazeCentre` (key = the frame with the top bit set, never a pass sequence: the same eye -> OpenXR view map and
+  smoothing as the VRS ring; `vrs_eye_fake` drives it without a tracker). Used by the blit unit's `SetOpticalCentre`,
+  `PassViewSetup`'s clip and `TaaUnitRect` (the Mix scissor), so all three agree within a frame.
+- **History kept across moves** (`SceneDlaa::SetMoveKeep`): a moved rect of the same size whose old and new windows overlap by at
+  least half per axis no longer resets. Run adds the origin delta to every MV (`CameraMv::SetMvBias` -> pass B's `DimsCB.MvBias`,
+  cbuffer 80 -> 96 bytes): crop pixel c of this frame was at c + mv + (O_new - O_old) in the old window. A larger jump, a resize, a
+  menu unit or a Run without MVs (`!mvDone` -> reset) resets as before. `KeptMoves()` counts them.
+- **Eye tracking start**: `g_vrsEyeAtStart` / `EyeGazeRequest` / `VrsEyeApply` / `HmNoteBlit` now also follow `g_areaGaze`.
+- **Menu**: "DLAA area follows eyes" after DLAA area (Picture group, VR only, hidden at area 100); value off / on / on (restart the
+  game). Saved, reset, read like the others (settings_check: 100 keys).
+- **117b** `dlaa_area_outline` (debug, dlaa.ini only): `AreaDrawOutline` -- 4 `ClearView` rects (~h/600 px) into RT0 right after
+  the blit's Draw (and its composite), armed per eye with the unit's rect mapped to the blit's output pixels.
+
+The user's Quest 3 has no eye tracker (`supportsEyeGazeInteraction = 0`): the test runs on `vrs_eye_fake = 1` + the outline.
+Not verified in the game yet.
+
+### Phase 118: render-thread CPU pass (three independent audits: Fable, Sonnet, Opus)
+
+All three: the hot paths are already lean; the 2026-11-16 profile overstated the mod (profiler ~0.3-0.4 ms + GPU timers 0.08 ms
+are level 4 only; census and shadow_lock were on). A normal player pays about 1.1-1.7 ms/frame. Built (each audit agreed on it):
+
+- **Record's jitter fraction memo** (`draw_ids.cpp`): the viewport origin's bits -> `Key::jit` recomputed only when they change
+  (2 floor + 2 lround per record before). Bit-identical.
+- **Forward MVP copy throttle** (`FwdJudgeDue`): the 64-byte MVP copy only refreshes an identity's near-camera verdict (read back
+  1-2 frames late anyway) -- now at first sight and then at most once every 8 frames (was every qualifying forward draw, ~380 driver
+  copies + `VSGetConstantBuffers1` per VR frame). The forward-depth log line shows the skipped count.
+- **OutCap memo** (`draw_ids.cpp`): bind flags never change -> one `GetDesc` per buffer pointer per arm (direct-mapped 256 table,
+  cleared in `ArmAndSeed`).
+- **Viewport / scissor cache**: `DidShadow::g_rsGen` is bumped by `hkRSSetViewports` (entry, every caller and context), a new
+  `hkRSSetScissorRects` (vtable 45), the mod's three direct `oRSSetViewports` calls (`RsBump`), `ReplayImpl` entry and exit (its raw
+  trampoline viewports), `Invalidate` (unconditional: ClearState / ExecuteCommandList / SwapDeviceContextState), `Drop` and
+  `FrameStart`. `CaptureShadow` copies the last getter result while the generation is unchanged instead of `RSGetViewports` +
+  `RSGetScissorRects` per record. On only when both hooks are in; 44 and 45 join the liveness targets. `did_shadow_verify` also
+  compares the cache with the getters (`RsCacheMismatch`, logged). The state-shadow log line adds "viewport cache (phase 118)".
+
+Tried and reverted: scanning the liveness vtable only every 16th call -- harness S19 (swapped state, a foreign vtable entry) needs
+the per-call check.
+
+Tests: drawid_harness all three modes pass; the harness hooks 44 / 45 too (and re-applies them after a swap in `Rehook`) and checks
+the cache was used and never disagreed: 168 463 cached records with `shverify=1` (every record compared), 0 mismatches. fps_cab,
+census, flat_views, light_fs, water_ps, outside_aa, bias_mask, lod_scope, settings round trip pass.
+
+Not done (medium / high risk, small): key-only records for static-skipped draws, a per-PS feature mask in hkDrawIndexed, dropping
+the shadow's own AddRef. Not measured in the game yet (expected ~0.25 ms/frame).

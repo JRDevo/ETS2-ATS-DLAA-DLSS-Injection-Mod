@@ -396,6 +396,8 @@ cbuffer DimsCB : register(b0) {
                          // forward ids come from FwdIdsH (t7, the forward depth's size), not the GREEN channel of t5
                          // (v0.10.0 phase 14: z = the static replay gate ran -- read by the Ctrl+F6 view only)
                          // v0.10.0 phase 21: w = the PIXEL PROBE centre (x | y << 16, full-image px), 0 = off (see the end)
+    float4 MvBias;       // phase 117: xy = added to every MV (crop px) -- the crop origin moved by (xy) since the last frame
+                         // (dlaa_area_gaze: the DLAA rect follows the eyes; the history stays, it is just found xy further)
 };
 Texture2D<float>           DepthIn   : register(t0);
 StructuredBuffer<float4>   Solve     : register(t1);
@@ -535,7 +537,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         if (!all(isfinite(mv))) mv = float2(0.0, 0.0);
         mv = clamp(mv, -4096.0, 4096.0);
     }
-    MvOut[id.xy] = mv;
+    MvOut[id.xy] = mv + MvBias.xy;   // phase 117: 0 unless the DLAA rect moved this frame (gaze-following area)
     // v0.10.0 phase 21 PIXEL PROBE (Alt+F8 with the dump, FwdMode.w = centre x | y << 16): the pixels of a 5 x 5 grid 48 px apart
     // around the centre write their inputs and decisions -- 128-byte record k = row * 5 + column at Probe[k * 128] (layout:
     // DrawIdMv::ProbeLog in draw_ids.cpp; keep in step). Nothing above depends on it: the MVs are the same with or without it.
@@ -1192,7 +1194,7 @@ bool CameraMv::Init(ID3D11Device* dev) {
     cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     cb.ByteWidth = (34 + kSlots) * 16;                 // v0.6.0: + AllPairs[128] (2592 bytes)
     if (FAILED(hr = dev->CreateBuffer(&cb, nullptr, &m_cbPairs))) { LogErr("MV: pair cbuffer hr=0x%lx", hr); return false; }
-    cb.ByteWidth = 80;                                 // v0.6.4: + Origin, FullSize (was 16); v0.7.8: + TileXf; v0.9.0: + ObjInfo
+    cb.ByteWidth = 96;                                 // v0.6.4: + Origin, FullSize (was 16); v0.7.8: + TileXf; v0.9.0: + ObjInfo; phase 117: + MvBias
                                                        // v0.10.0 phase 9: + FwdMode
     if (FAILED(hr = dev->CreateBuffer(&cb, nullptr, &m_cbDims))) { LogErr("MV: dims cbuffer hr=0x%lx", hr); return false; }
 
@@ -1434,6 +1436,8 @@ bool CameraMv::WriteDims(ID3D11DeviceContext* ctx, uint32_t w, uint32_t h, uint3
     memcpy(mp.pData, dims, sizeof(dims));
     memcpy((uint8_t*)mp.pData + sizeof(dims), obj, sizeof(obj));
     memcpy((uint8_t*)mp.pData + sizeof(dims) + sizeof(obj), fwdMode, sizeof(fwdMode));
+    const float bias[4] = { m_mvBiasX, m_mvBiasY, 0.0f, 0.0f };   // phase 117: the rect move (SetMvBias; 0 = none)
+    memcpy((uint8_t*)mp.pData + sizeof(dims) + sizeof(obj) + sizeof(fwdMode), bias, sizeof(bias));
     ctx->Unmap(m_cbDims.Get(), 0);
     return true;
 }

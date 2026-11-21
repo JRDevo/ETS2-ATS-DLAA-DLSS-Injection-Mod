@@ -2997,11 +2997,20 @@ int      s_vtLogs = 0;
 Stats    s_st;                                   // the owner thread's counters (TakeStats reads them on the same thread)
 
 inline uint32_t Tid() { return (uint32_t)__readgsdword(0x48); }   // TEB ClientId.UniqueThread (x64) = GetCurrentThreadId
+// phase 118 (CPU audit): bind flags never change after a buffer is created -- OutCap is memoised per pointer (direct-mapped, 256
+// entries, owner thread only), cleared at every ArmAndSeed (pass start / re-arm), so a buffer freed and re-created at the same
+// address can only be stale inside one pass. Saves a GetDesc per changed VB / IB / cbuffer bind.
+struct OutCapEnt { const void* p; bool cap; };
+OutCapEnt s_outCap[256] = {};
 inline bool OutCap(ID3D11Buffer* b) {
     if (!b) return false;
+    const uintptr_t a = (uintptr_t)b;
+    OutCapEnt& e = s_outCap[(a >> 4 ^ a >> 12) & 255u];
+    if (e.p == (const void*)b) return e.cap;
     D3D11_BUFFER_DESC d{};
     b->GetDesc(&d);
-    return (d.BindFlags & kOutBind) != 0;
+    e.p = b; e.cap = (d.BindFlags & kOutBind) != 0;
+    return e.cap;
 }
 template <class T> inline bool Put(T*& slot, T* p) {   // our reference moves to p; true = another object
     if (slot == p) return false;
@@ -3073,6 +3082,7 @@ bool ShUsable(ID3D11DeviceContext1* ctx, bool count) {
 // with `ps` (phase 93), arm the PS / OM bank and read its unknown groups. The getters' references become the shadow's.
 // (phase 93: moved here from CaptureShadow unchanged, so FwdStates / CapturePsShadow arm the same way)
 void ArmAndSeed(ID3D11DeviceContext1* ctx, bool ps) {
+    memset(s_outCap, 0, sizeof(s_outCap));               // phase 118: the OutCap memo lives for one arm
     Sh& h = s_h;
     void* const id = static_cast<ID3D11DeviceContext*>(ctx);
     const uint32_t tid = Tid();
@@ -3264,8 +3274,21 @@ void InvalidateSlow(void* ctx, int why) {
     if (ctx && (ctx == s_ctx.load(std::memory_order_relaxed) || ctx == s_alias.load(std::memory_order_relaxed)))
         KillNow(why >= 0 && why < kKillN ? why : kKOther);
 }
+std::atomic<uint32_t> g_rsGen{0};                // phase 118: see draw_ids.h
+bool     s_rsTracked = false;
+bool     s_rsValid = false;
+uint32_t s_rsSeen = 0;
+UINT     s_rsNVp = 0, s_rsNSc = 0;
+D3D11_VIEWPORT s_rsVp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+D3D11_RECT     s_rsSc[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+uint64_t s_rsHits = 0, s_rsMismatch = 0, s_rsVerCtr = 0;
+int      s_rsLogs = 0;
+void SetRsTracked(bool on) { s_rsTracked = on; s_rsValid = false; }
+uint64_t RsCacheHits() { return s_rsHits; }
+uint64_t RsCacheMismatch() { return s_rsMismatch; }
 void Drop(int why) {
     if (!s_on.load(std::memory_order_relaxed)) return;
+    BumpRs();                                            // phase 118: a pass boundary / whole-state call: the cache is re-read
     g_armedPs.store(false, std::memory_order_relaxed);   // phase 93
     const bool was = g_armed.exchange(false, std::memory_order_relaxed);
     if (Tid() == s_tid.load(std::memory_order_relaxed)) ReleaseAll();     // the next Record re-reads (not armed)
@@ -3274,6 +3297,7 @@ void Drop(int why) {
 }
 void FrameStart() {
     if (!s_on.load(std::memory_order_relaxed)) return;
+    BumpRs();                                            // phase 118
     g_armedPs.store(false, std::memory_order_relaxed);   // phase 93
     if (g_armed.exchange(false, std::memory_order_relaxed)) {
         s_kill.store(true, std::memory_order_relaxed);
@@ -3451,18 +3475,44 @@ bool DrawIdRecord::CaptureShadow(ID3D11DeviceContext1* ctx, State& s, const Stat
     ctx->VSGetShaderResources(0, kVsSrv, s.srv);
     for (int t = 0; t < kVsSrv; ++t) if (s.srv[t]) own |= kOSrv0 << t;
     {
-        D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-        UINT nv = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-        ctx->RSGetViewports(&nv, vps);
-        if (nv > (UINT)kVp) nv = kVp;
+        // phase 118: the cached getter result while no viewport / scissor set happened since (g_rsGen); every s_verifyEvery-th
+        // cached record (did_shadow_verify, level 4) and every harness check also reads the getters and compares
+        const uint32_t gen = g_rsGen.load(std::memory_order_relaxed);
+        const bool cached = s_rsTracked && s_rsValid && gen == s_rsSeen;
+        const bool check = cached && (testBits || (s_verifyEvery > 0 && ++s_rsVerCtr >= (uint64_t)s_verifyEvery));
+        if (!cached || check) {
+            UINT nv = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+            ctx->RSGetViewports(&nv, vps);
+            D3D11_RECT scs[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+            UINT ns = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            ctx->RSGetScissorRects(&ns, scs);
+            if (check) {
+                s_rsVerCtr = 0;
+                if (nv != s_rsNVp || ns != s_rsNSc || memcmp(vps, s_rsVp, sizeof(D3D11_VIEWPORT) * nv) != 0 ||
+                    memcmp(scs, s_rsSc, sizeof(D3D11_RECT) * ns) != 0) {
+                    ++s_rsMismatch;
+                    if (s_rsLogs < 5 && !testBits) {
+                        ++s_rsLogs;
+                        LogWarn("MV draw-ids shadow: viewport / scissor cache MISMATCH %d/5 (cached %u vp %u sc, runtime %u vp %u sc; "
+                            "vp0 cached %.2f,%.2f runtime %.2f,%.2f) -- a set bypassed the hooks; the record takes the runtime's values",
+                            s_rsLogs, s_rsNVp, s_rsNSc, nv, ns, s_rsNVp ? (double)s_rsVp[0].TopLeftX : -1.0,
+                            s_rsNVp ? (double)s_rsVp[0].TopLeftY : -1.0, nv ? (double)vps[0].TopLeftX : -1.0, nv ? (double)vps[0].TopLeftY : -1.0);
+                    }
+                }
+            }
+            s_rsNVp = nv; s_rsNSc = ns;
+            memcpy(s_rsVp, vps, sizeof(D3D11_VIEWPORT) * nv);
+            memcpy(s_rsSc, scs, sizeof(D3D11_RECT) * ns);
+            s_rsSeen = gen; s_rsValid = s_rsTracked;
+        }
+        if (cached) ++s_rsHits;                           // (also a checked one: it would have used the cache)
+        const UINT nv = s_rsNVp > (UINT)kVp ? (UINT)kVp : s_rsNVp;
         s.nVp = nv;
-        memcpy(s.vp, vps, sizeof(D3D11_VIEWPORT) * nv);
-        D3D11_RECT scs[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-        UINT ns = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-        ctx->RSGetScissorRects(&ns, scs);
-        if (ns > (UINT)kSc) ns = kSc;
+        memcpy(s.vp, s_rsVp, sizeof(D3D11_VIEWPORT) * nv);
+        const UINT ns = s_rsNSc > (UINT)kSc ? (UINT)kSc : s_rsNSc;
         s.nSc = ns;
-        memcpy(s.sc, scs, sizeof(D3D11_RECT) * ns);
+        memcpy(s.sc, s_rsSc, sizeof(D3D11_RECT) * ns);
     }
     // ---- the shadowed groups (a group naming an output-capable buffer is read by its getter: the hazard tracking may have
     // unbound it) ----
@@ -3756,9 +3806,17 @@ bool DrawIdRecord::Record(ID3D11DeviceContext1* ctx, UINT ic, UINT inst, UINT si
     k.inst = instanced ? inst : 1u;                      // v0.10.0 phase 14 round 4 (the clutter-batch rule)
     {                                                    // v0.10.0 phase 14 round 4: the viewport's sub-pixel jitter
         const float ox = s.nVp ? s.vp[0].TopLeftX : 0.0f, oy = s.nVp ? s.vp[0].TopLeftY : 0.0f;
-        const float fx = ox - std::floor(ox + 0.5f), fy = oy - std::floor(oy + 0.5f);   // [-0.5, 0.5]
-        const int jx = (int)std::lround(fx * 16384.0f), jy = (int)std::lround(fy * 16384.0f);
-        k.jit = (UINT)(uint16_t)(int16_t)jx | ((UINT)(uint16_t)(int16_t)jy << 16);
+        // phase 118 (CPU audit): the viewport is the same for nearly every draw of a pass -- the packed value is recomputed
+        // only when the origin changes (bit compare; the same result as before, 2 floor + 2 lround saved per record)
+        uint32_t bx, by;
+        memcpy(&bx, &ox, 4); memcpy(&by, &oy, 4);
+        if (!m_jitValid || bx != m_jitBx || by != m_jitBy) {
+            const float fx = ox - std::floor(ox + 0.5f), fy = oy - std::floor(oy + 0.5f);   // [-0.5, 0.5]
+            const int jx = (int)std::lround(fx * 16384.0f), jy = (int)std::lround(fy * 16384.0f);
+            m_jitK = (UINT)(uint16_t)(int16_t)jx | ((UINT)(uint16_t)(int16_t)jy << 16);
+            m_jitBx = bx; m_jitBy = by; m_jitValid = true;
+        }
+        k.jit = m_jitK;
     }
     k.vpMax = s.nVp ? s.vp[0].MaxDepth : 1.0f;
     k.ic = ic; k.cbFirst = s.cbFirst[0]; k.cbNum = s.cb[0] ? s.cbNum[0] : 0;   // v0.10.0 phase 4 (dump; State is released)
@@ -4211,6 +4269,8 @@ DrawIdRecord::ReplayResult DrawIdRecord::ReplayImpl(ID3D11DeviceContext1* ctx, I
                                                      bool forward, UINT idBase, ID3D11DepthStencilState* depthDss,
                                                      ID3D11BlendState* depthBs, bool conservative) {
     ReplayResult rr;
+    DidShadow::BumpRs();                                 // phase 118: the replay sets viewports through the raw trampoline --
+    struct RsBumpAtExit { ~RsBumpAtExit() { DidShadow::BumpRs(); } } rsBumpAtExit;   //   the cache is stale after it
     if (!ctx) return rr;
     Flush(ctx);                                          // MVP copies of everything recorded so far (queued first)
     // v0.10.0 phase 10: depth mode (the forward-depth batch) has its own cursor and never touches the id state; the id replay

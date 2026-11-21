@@ -1132,6 +1132,15 @@ int               g_biasCfg = 100;
 // live from the menu's "Motion blur" row (flat only). Only the flat main view's units blur (SetMotionBlurOk before each Run).
 int               g_mblurPct = 0;
 bool              g_mblurShow = false;     // phase 100b dlaa.ini motion_blur_show: the pink test view (the row's last step)
+// phase 117 GAZE-FOLLOWING DLAA AREA: dlaa.ini dlaa_area_gaze 0/1 (VR, default 0), live from the menu's "DLAA area follows eyes" row.
+// On: the DLAA rect's centre is dragged along by the gaze (VrsGazeCentre: the eye tracker, or vrs_eye_fake) -- the box stays put
+// while the gaze is inside its inner half and moves with it beyond that; the units keep their history across the moves (SceneDlaa::
+// SetMoveKeep: the origin delta is added to the MVs). No eye tracker = the optical centre, as with 0.
+int               g_areaGaze = 0;
+// phase 117b: dlaa.ini dlaa_area_outline 0/1 (debug, dlaa.ini only, default 0) -- a thin RED frame on the DLAA rect of each eye,
+// drawn right after the game's blit (ClearView of 4 thin rects into the eye picture). To see where the area is / that it moves.
+int               g_areaOutline = 0;
+void DlaaAreaCentre(int eye, float* u, float* v);   // phase 117: the eye's DLAA rect centre this frame (uv)
 // phase 103 OWN-VEHICLE SHADOW GRID LOCK (src/shadow_lock.h; the "phase 103" block above hkMap): dlaa.ini shadow_lock 0/1 (phase
 // 105a: default 1 = on, was 0) locks the own vehicle's shadow onto a fixed sub-texel phase of each sun cascade; shadow_lock_phase
 // 0..1 (default 0.5) = that phase; shadow_lock_diag 0/1 (default 1 while the feature is new) = find the blocks / pair the slices /
@@ -2471,6 +2480,18 @@ typedef void (STDMETHODCALLTYPE* OMSetRenderTargets_t)(ID3D11DeviceContext*, UIN
 Draw_t               oDraw = nullptr;
 OMSetRenderTargets_t oOMSetRenderTargets = nullptr;
 RSSetViewports_t     oRSSetViewports = nullptr;
+// phase 118 (CPU audit): the viewport / scissor cache of DidShadow (draw_ids.h BumpRs) -- every set that bypasses the hooks bumps it
+#ifdef WITH_DLAA
+inline void RsBump() { DidShadow::BumpRs(); }
+#else
+inline void RsBump() {}
+#endif
+typedef void (STDMETHODCALLTYPE* RSSetScissorRects_t)(ID3D11DeviceContext*, UINT, const D3D11_RECT*);
+RSSetScissorRects_t  oRSSetScissorRects = nullptr;
+void STDMETHODCALLTYPE hkRSSetScissorRects(ID3D11DeviceContext* ctx, UINT n, const D3D11_RECT* r) {
+    RsBump();                                            // phase 118: only the cache generation, any context / caller
+    oRSSetScissorRects(ctx, n, r);
+}
 
 // Main scene depth (held ref, replaced when the game hands us a new one).
 // Only touched from the render thread, so no lock.
@@ -3869,6 +3890,7 @@ void SaveSettings(uint64_t n) {
     if (g_xrHiddenMaskExplicit) snprintf(add("xr_hidden_mask"), sizeof(kv[0].val), "%d", g_xrHiddenMask);   // phase 40
     snprintf(add("motion_blur"), sizeof(kv[0].val), "%d", g_mblurPct);                       // phase 100 (Motion blur row)
     snprintf(add("motion_blur_show"), sizeof(kv[0].val), "%d", g_mblurShow ? 1 : 0);         // phase 100b (its "+ pink" step)
+    snprintf(add("dlaa_area_gaze"), sizeof(kv[0].val), "%d", g_areaGaze);                    // phase 117 (DLAA area follows eyes row)
     if (g_bugExplicit) {                                  // phase 89d (the Bug report rows; report_all's forced values never)
         if (g_rewindSecs >= 0.0f) snprintf(add("rewind_secs"), sizeof(kv[0].val), "%.1f", (double)g_rewindSecs);
         snprintf(add("capture_mode"), sizeof(kv[0].val), "%d", g_captureMode);
@@ -8281,7 +8303,9 @@ void PassViewSetup(PassSlot& n) {
     for (int e = 0; e < eyes; ++e) {
         const bool have = g_vrMode && g_optC[e].have;
         uint32_t x = 0, y = 0, w = 0, h = 0;
-        SceneDlaa::CropRect(g_sceneW, g_sceneH, area, have ? g_optC[e].u : 0.5f, have ? g_optC[e].v : 0.5f, &x, &y, &w, &h);
+        float cu = 0.5f, cv = 0.5f;                       // phase 117: the gaze-following centre when dlaa_area_gaze is on
+        if (have) DlaaAreaCentre(e, &cu, &cv);
+        SceneDlaa::CropRect(g_sceneW, g_sceneH, area, cu, cv, &x, &y, &w, &h);
         if ((LONG)x < l) l = (LONG)x;
         if ((LONG)y < t) t = (LONG)y;
         if ((LONG)(x + w) > r) r = (LONG)(x + w);
@@ -9163,6 +9187,7 @@ void ReconcileViewports(ID3D11DeviceContext* ctx, bool gameJustSet) {
     } else {
         oRSSetViewports(ctx, g_gameVpN, g_gameVp);
     }
+    RsBump();                                            // phase 118: the viewport cache (direct trampoline call)
     g_vpShifted = shift; g_vpShiftX = ux; g_vpShiftY = uy; g_vpOver = over;
     if (slShift) ++g_slVpIssued;                         // phase 103 (stats)
 }
@@ -9249,6 +9274,7 @@ template <class F> int VpEdgeFill(ID3D11DeviceContext* ctx, F&& redraw) {
     ID3D11RasterizerState* twin = gameScissor ? nullptr : LightFsScissorRs(ctx, rs);
     if (gameScissor || twin) {
         oRSSetViewports(ctx, g_gameVpN, g_gameVp);         // the game's own viewport (= what an unshifted Draw rasterises)
+        RsBump();                                          // phase 118
         g_vpShifted = false; g_vpOver = false;
         if (twin) ctx->RSSetState(twin);
         for (int i = 0; i < nr; ++i) {
@@ -9272,6 +9298,7 @@ void LightFsEdgeFill(ID3D11DeviceContext* ctx, UINT vertexCount, UINT startVerte
 
 void STDMETHODCALLTYPE hkRSSetViewports(ID3D11DeviceContext* ctx, UINT n, const D3D11_VIEWPORT* vps) {
     CPU_HOOK_COUNT(kHkRSSetVp);                                 // phase 31 CPU profiler (cpu_prof.h)
+    RsBump();                                            // phase 118: the viewport cache (every caller, every context)
     if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(oRSSetViewports(ctx, n, vps)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
     TraceVp(ctx, n, vps);
     if (!IsGameCtx(ctx)) {                         // v0.6.2: other contexts never touch g_gameVp / ReconcileViewports
@@ -12795,6 +12822,38 @@ void VrsGazeCentre(int eye, uint64_t s, float cu, float cv, float* u, float* v) 
     if (off > g.offMax) g.offMax = off;
     *u = g.u; *v = g.v;
 }
+// phase 117 (dlaa_area_gaze): the DLAA rect centre of `eye` for this Present -- the optical centre (g_optC) when off / unknown /
+// flat, else a box centre DRAGGED by the gaze: it stays while the gaze is within kAreaGazeDead of the box's half size from it, and
+// moves just enough to keep the gaze at that edge beyond (no jumps, no re-centring). One value per eye per Present, so the pass's
+// clip (PassViewSetup), the Mix scissor and the blit's Run agree; the gaze is read through VrsGazeCentre (its own key: the frame
+// with the top bit set, never a pass sequence) -- the same eye -> OpenXR view map and smoothing as the VRS ring.
+constexpr float kAreaGazeDead = 0.5f;
+struct AreaGazeEye { uint64_t frame = ~0ull; float u = 0.5f, v = 0.5f; bool init = false; };
+AreaGazeEye g_agz[2];
+inline float AreaGazeDrag(float box, float gaze, float dead, float lo, float hi) {
+    if (gaze > box + dead) box = gaze - dead;
+    else if (gaze < box - dead) box = gaze + dead;
+    return box < lo ? lo : (box > hi ? hi : box);
+}
+void DlaaAreaCentre(int eye, float* u, float* v) {
+    const bool have = eye >= 0 && eye < kMaxEyes && g_optC[eye].have;
+    *u = have ? g_optC[eye].u : 0.5f;
+    *v = have ? g_optC[eye].v : 0.5f;
+    const int area = SceneDlaa::Area();
+    if (!have || !g_areaGaze || !g_vrMode || area >= 100) { if (eye >= 0 && eye < 2) g_agz[eye].init = false; return; }
+    AreaGazeEye& a = g_agz[eye & 1];
+    const uint64_t fr = g_frames.load(std::memory_order_relaxed);
+    if (a.init && a.frame == fr) { *u = a.u; *v = a.v; return; }
+    float gu = *u, gv = *v;
+    VrsGazeCentre(eye, (1ull << 63) | fr, *u, *v, &gu, &gv);
+    if (!a.init) { a.u = *u; a.v = *v; a.init = true; }
+    const float half = 0.005f * (float)area;      // the box's half size in uv (area % of the width / height)
+    const float dead = half * kAreaGazeDead;
+    a.u = AreaGazeDrag(a.u, gu, dead, half, 1.0f - half);
+    a.v = AreaGazeDrag(a.v, gv, dead, half, 1.0f - half);
+    a.frame = fr;
+    *u = a.u; *v = a.v;
+}
 // Every >= 10 s with the log at info or more (and vrs_eye on): one "Eye tracking @" line -- what the tester's log shows.
 void VrsGazeMaybeLog() {
     static uint64_t s_lastMs = 0, s_lastFrame = 0;
@@ -12859,7 +12918,7 @@ void VrsGazeMaybeLog() {
     s_prevRefills = vs.dynRefills; s_prevEnters = vs.dynEnters; s_prevUs = vs.dynRefillUs;
 }
 // The ini / menu values -> XrHook: sync + locate the gaze per frame only while it is used (vrs_eye on, VRS on, not the fake gaze).
-void VrsEyeApply() { XrHook::EyeGazeActive(g_vrsEye != 0 && g_vrsOn != 0 && !g_vrsEyeFake); }
+void VrsEyeApply() { XrHook::EyeGazeActive(((g_vrsEye != 0 && g_vrsOn != 0) || g_areaGaze != 0) && !g_vrsEyeFake); }   // 117: + the DLAA area
 
 // Every >= 10 s (log level 4): one "hidden area mask @" line.
 void HmMaybeLogStats() {
@@ -12972,6 +13031,7 @@ void VrsApplyConfig() {
 #else
 inline void VrsOnBind(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, const void*) {}   // (no VRS without WITH_DLAA)
 inline void VrsNoteBlit(uint64_t, int, void*, void*) {}
+void DlaaAreaCentre(int, float* u, float* v) { *u = 0.5f; *v = 0.5f; }   // phase 117 (no DLAA: no area)
 #endif
 
 void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT n,
@@ -15999,7 +16059,9 @@ uint32_t g_taaScLastW = 0, g_taaScLastH = 0;             // the last re-issued t
 // the rect a blit's unit uses in a W x H picture (as HandlePossibleBlit: SetOpticalCentre, then Run's Geometry)
 void TaaUnitRect(uint32_t W, uint32_t H, bool centre, int eye, uint32_t* x, uint32_t* y, uint32_t* w, uint32_t* h) {
     const bool c = !centre && eye >= 0 && eye < kMaxEyes && g_optC[eye].have;
-    SceneDlaa::CropRect(W, H, SceneDlaa::Area(), c ? g_optC[eye].u : 0.5f, c ? g_optC[eye].v : 0.5f, x, y, w, h);
+    float cu = 0.5f, cv = 0.5f;                           // phase 117: the gaze-following centre when dlaa_area_gaze is on
+    if (c) DlaaAreaCentre(eye, &cu, &cv);
+    SceneDlaa::CropRect(W, H, SceneDlaa::Area(), cu, cv, x, y, w, h);
 }
 // The box for a W x H re-issue (true), or none = the full draw (false).
 bool TaaScissorBox(uint32_t W, uint32_t H, D3D11_RECT* box) {
@@ -16766,6 +16828,46 @@ void TaaDrawSplitOverlay(ID3D11DeviceContext* ctx) {
 }
 #endif
 
+#ifdef WITH_DLAA
+// phase 117b (dlaa_area_outline): the DLAA rect of the eye as a thin red frame, right after the blit's Draw (and its composite):
+// 4 ClearView rects into RT0 (must still be the blit's target). x / y / w / h = the rect in RT0 pixels (armed by HandlePossibleBlit).
+struct AreaOutlineOv { bool pending = false; void* rt = nullptr; LONG x = 0, y = 0, w = 0, h = 0; };
+AreaOutlineOv g_areaOv;
+uint64_t g_areaOvDrawn = 0;
+void AreaDrawOutline(ID3D11DeviceContext* ctx) {
+    g_areaOv.pending = false;
+    static int s_cv = -1;                                 // the driver's ClearView support (once)
+    if (s_cv < 0) {
+        PcPtr<ID3D11Device> dev;
+        ctx->GetDevice(dev.GetAddressOf());
+        D3D11_FEATURE_DATA_D3D11_OPTIONS o{};
+        s_cv = dev && SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o, sizeof(o))) && o.ClearView ? 1 : 0;
+        if (!s_cv) LogWarn("dlaa_area_outline: the driver has no ClearView -- no outline");
+    }
+    if (!s_cv) return;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ctx->OMGetRenderTargets(1, &rtv, nullptr);
+    if (!rtv) return;
+    ID3D11Resource* res = nullptr;
+    rtv->GetResource(&res);
+    const bool same = res && (void*)res == g_areaOv.rt;
+    if (res) res->Release();
+    PcPtr<ID3D11DeviceContext1> c1;
+    if (same && SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)c1.GetAddressOf())) && c1) {
+        const LONG t = (std::max)(2L, g_areaOv.h / 600);  // ~4 px on a 2400+ px tall eye
+        const LONG x0 = g_areaOv.x, y0 = g_areaOv.y, x1 = g_areaOv.x + g_areaOv.w, y1 = g_areaOv.y + g_areaOv.h;
+        const D3D11_RECT rc[4] = { { x0, y0, x1, y0 + t }, { x0, y1 - t, x1, y1 }, { x0, y0, x0 + t, y1 }, { x1 - t, y0, x1, y1 } };
+        const FLOAT red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+        t_inDlaa = true;
+        c1->ClearView(rtv, red, rc, 4);
+        t_inDlaa = false;
+        if (g_areaOvDrawn++ == 0) Log("dlaa_area_outline (phase 117b): red frame drawn (first: (%ld,%ld) %ldx%ld, %ld px)", x0, y0,
+                                      g_areaOv.w, g_areaOv.h, t);
+    }
+    rtv->Release();
+}
+#endif
+
 void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
     // 1. RT0: the backbuffer (flat) or an eye-sized RGBA/BGRA texture (VR).
     ID3D11RenderTargetView* rtv = nullptr;
@@ -17358,7 +17460,7 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
 #ifdef WITH_DLAA
         if (g_slOn) SlNoteBlitEye(slot.s, eye);           // phase 103c: the eye of that pass's sun light read (shadow lock truth)
         VrsNoteBlit(slot.s, eye, rtPtr, slot.fwdTex);     // phase 34b: learn the RT cycle / forward colours, check the entered eye
-        if (g_xrHiddenMask || g_vrsEye)                   // phase 40: eye -> OpenXR view (the swapchain image), the masked eye check
+        if (g_xrHiddenMask || g_vrsEye || g_areaGaze)     // phase 40: eye -> OpenXR view (the swapchain image), the masked eye check
                                                           //   (phase 59: + vrs_eye -- the gaze of the eye's own view)
             HmNoteBlit(slot.s, eye, rtPtr, rvd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY ? rvd.Texture2DArray.FirstArraySlice : 0,
                        slot.sceneClears);
@@ -17569,7 +17671,7 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
         // v0.6.4 DLAA area: rect centre = this eye's adopted optical centre (VR), (0.5, 0.5) until known / flat.
         // NoteOpticalCentre only changes it on a > 0.01 re-adopt; Run resets the eye's history if the rect moved.
         if (isBackbuffer || !g_optC[eye].have) dl.SetOpticalCentre(0.5f, 0.5f);
-        else dl.SetOpticalCentre(g_optC[eye].u, g_optC[eye].v);
+        else { float cu, cv; DlaaAreaCentre(eye, &cu, &cv); dl.SetOpticalCentre(cu, cv); }   // phase 117: + the gaze (dlaa_area_gaze)
         // v0.9.0 r8: which FIFO pass this blit consumed (only the "MV objects: mask dropout" diagnostic prints it)
         dl.Mv().SetObjPassInfo(slot.s, (int)(g_passSeq - g_fifoHead), g_cOverflow, g_passSeq);
         // phase 82 (game_taa): a held pass the tonemap handed to the blit unit runs on the game's tonemap RE-ISSUED on the raw jittered
@@ -17690,6 +17792,17 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
         }
     }
     if (!passive) censusPaint();                          // phase 115 (see censusPaint above: after DLAA, before the game's blit draw)
+    // phase 117b (dlaa_area_outline): this eye's DLAA rect as a red frame over the blit's output (render rect -> output pixels)
+    if (g_areaOutline && g_vrMode && !viewUnknown && !passive && dl.FullW() && dl.FullH() &&
+        (dl.RectW() < dl.FullW() || dl.RectH() < dl.FullH())) {
+        const double ow = blitOw ? (double)blitOw : (double)bd.Width, oh = blitOw ? (double)blitOh : (double)bd.Height;
+        const double sx = ow / (double)dl.FullW(), sy = oh / (double)dl.FullH();
+        g_areaOv.pending = true; g_areaOv.rt = rtPtr;
+        g_areaOv.x = (LONG)((blitOw ? blitOx : 0) + std::lround(dl.RectX() * sx));
+        g_areaOv.y = (LONG)((blitOw ? blitOy : 0) + std::lround(dl.RectY() * sy));
+        g_areaOv.w = (LONG)std::lround(dl.RectW() * sx);
+        g_areaOv.h = (LONG)std::lround(dl.RectH() * sy);
+    }
     // phase 82: game_taa = 2 -> the split line + labels over this blit's output, after its Draw (and the composite), every frame
     if (g_gameTaa == GameTaa::kSplit && !viewUnknown && !passive) {
         if (slot.taaAct == GameTaa::kActHdr && slot.pre == 1) taaModRan = true;   // (the HDR path blended before the tonemap)
@@ -17912,6 +18025,7 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT vertexCount, UINT s
                            g_gameVpN > 0 && g_gameVp[0].MinDepth == 0.0f && g_gameVp[0].MaxDepth == 1.0f;
     if (fsUnshift) {
         oRSSetViewports(ctx, g_gameVpN, g_gameVp);
+        RsBump();                                          // phase 118
         if (g_cFsUnshift++ == 0)
             Log("jitter (v0.10.0 phase 25): full-screen draw (verts=%u, viewport depth 0..1) inside a jittered %s pass issued with the "
                 "game's own viewport %.0fx%.0f (no shift, no overscan) -- the fog / screen-space pass samples the scene texel-aligned; "
@@ -17938,6 +18052,7 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT vertexCount, UINT s
     if (g_taaPost.Any() && !t_inDlaa) TaaPostAfterDraw(ctx, 0, vertexCount, startVertex, 0);   // phase 82
     if (g_compEye >= 0 && !t_inDlaa) RunPendingComposite(ctx);   // v0.7.0 (before the scene span closes)
     if (g_taaSplitOv.pending && !t_inDlaa) TaaDrawSplitOverlay(ctx);   // phase 82: after the composite, over the blit
+    if (g_areaOv.pending && !t_inDlaa) AreaDrawOutline(ctx);          // phase 117b: dlaa_area_outline (debug)
     if (g_menuBlitEye >= 0 && !t_inDlaa) MenuDrawVr(ctx);         // v0.10.0 tuning menu: VR panel + fps box over this eye's picture
     if (pvMenuIdx >= 0 && !t_inDlaa) MenuDrawPreview(ctx, pvMenuIdx, 'a');   // v0.10.0 phase 15: ... on a VR menu-screen eye
 #endif
@@ -20649,6 +20764,25 @@ uint64_t FwdIdentity(ID3D11DeviceContext* ctx, UINT indexCount, UINT startIndex,
     const uint64_t id = ObjMix(kh + 0x9E3779B97F4A7C15ull * ((uint64_t)occ + 1));
     return id ? id : 1;
 }
+// phase 118 (CPU audit): the MVP copy only refreshes the identity's near-camera verdict (g_fwdNear, read back 1-2 frames late
+// anyway) -- an identity is copied at first sight and then at most once every kFwdJudgeFrames frames (was: every draw of every
+// pass, ~380 driver copies + VSGetConstantBuffers1 per VR frame). Table keyed by the identity, cleared when half full.
+constexpr uint32_t kFwdJudgeN = 4096, kFwdJudgeFrames = 8;
+struct FwdJudgeEnt { uint64_t id; uint64_t fr; };
+FwdJudgeEnt g_fwdJudge[kFwdJudgeN] = {};
+uint32_t    g_fwdJudgeFill = 0;
+uint64_t    g_fwdMvpThrottled = 0;
+bool FwdJudgeDue(uint64_t id) {
+    const uint64_t fr = g_frames.load(std::memory_order_relaxed);
+    if (g_fwdJudgeFill >= kFwdJudgeN / 2) { memset(g_fwdJudge, 0, sizeof(g_fwdJudge)); g_fwdJudgeFill = 0; }
+    uint32_t h = (uint32_t)(id ^ (id >> 29)) & (kFwdJudgeN - 1);
+    while (g_fwdJudge[h].id && g_fwdJudge[h].id != id) h = (h + 1) & (kFwdJudgeN - 1);
+    FwdJudgeEnt& e = g_fwdJudge[h];
+    if (!e.id) { e.id = id; e.fr = fr; ++g_fwdJudgeFill; return true; }
+    if (fr - e.fr < kFwdJudgeFrames) return false;
+    e.fr = fr;
+    return true;
+}
 // the draw's MVP (VS cbuffer slot 0, rows 4..7; v0.10.0 phase 22: the VS's MVP row, DrawIdMv::MvpRow) -> the open staging slot
 // (+ what the near-camera log line names). phase 57: `vs` = the draw's vertex shader (FwdOnDraw reads it once)
 void FwdNoteMvp(ID3D11DeviceContext* ctx, uint64_t id, UINT indexCount, ID3D11DepthStencilState* dss,
@@ -20656,6 +20790,7 @@ void FwdNoteMvp(ID3D11DeviceContext* ctx, uint64_t id, UINT indexCount, ID3D11De
     if (g_fwdRbOpen < 0 || !g_fwdDev) return;
     FwdRbSlot& S = g_fwdRbs[g_fwdRbOpen];
     if (S.n >= kFwdRbMax) return;
+    if (!FwdJudgeDue(id)) { ++g_fwdMvpThrottled; return; }   // phase 118: judged recently
     if (g_ctx1Owner != ctx) {
         if (g_ctx1) { g_ctx1->Release(); g_ctx1 = nullptr; }
         ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&g_ctx1);
@@ -20818,12 +20953,12 @@ void FwdOnPassStart(ID3D11DeviceContext* ctx) {
         LogDbg("MV forward depth: per pass over %llu passes -- forward draws %.1f, recorded for the batch %.1f (over-blended, depth test "
             "without depth write, world layer), skipped: sky / cabin layer %.1f, other states %.1f, near-camera %.1f, "
             "not recorded %.1f | CPU %.3f ms/pass (recording, in the game's draws) | r11: near-camera = MVP origin < %.2f m "
-            "(mv_fwd_min_m): MVP copies %.1f, verdicts %.1f (near %.1f), passes without a readback slot %llu; "
+            "(mv_fwd_min_m): MVP copies %.1f (phase 118: %.1f skipped, judged in the last 8 frames), verdicts %.1f (near %.1f), passes without a readback slot %llu; "
             "near-range px %.0f (forward depth >= 0.9, ignored by the MV pass; per frame, 1-in-16 estimate)",
             (unsigned long long)g_fwdPassesLive, (double)g_fwdSeen / p,
             (double)g_fwdRedrawn / p, (double)g_fwdSkLayer / p, (double)g_fwdSkState / p, (double)g_fwdSkNear / p,
             (double)g_fwdSkFail / p, (double)g_fwdTicks * 1000.0 / qf / p, (double)g_fwdMinM,
-            (double)g_fwdMvpCopies / p, (double)g_fwdVerdicts / p, (double)g_fwdVerdictsNear / p,
+            (double)g_fwdMvpCopies / p, (double)g_fwdMvpThrottled / p, (double)g_fwdVerdicts / p, (double)g_fwdVerdictsNear / p,
             (unsigned long long)g_fwdNoSlot, nearPx);
     if (g_fwdStatLogs <= 200) {                           // v0.10.0 phase 10: the batch
         const double pb = g_fwdBatches ? (double)g_fwdBatches : 1.0;
@@ -20841,6 +20976,7 @@ void FwdOnPassStart(ID3D11DeviceContext* ctx) {
     g_fwdBatches = g_fwdBatchSegs = g_fwdBatchDraws = g_fwdBatchInit = g_fwdBatchNoSnap = 0;
     g_fwdBatchFail = g_fwdBatchTicks = g_fwdBatchForced = 0;
     g_fwdSeen = g_fwdRedrawn = g_fwdSkLayer = g_fwdSkState = g_fwdSkFail = 0;
+    g_fwdMvpThrottled = 0;                               // phase 118
     g_fwdSkNear = g_fwdMvpCopies = g_fwdVerdicts = g_fwdVerdictsNear = g_fwdNoSlot = 0;   // v0.9.0 r11
     g_fwdNearPx0 = npx; g_fwdNearFr0 = nfr;
     g_fwdTicks = 0;
@@ -22173,6 +22309,12 @@ void DidStatsTag(char* buf, size_t cap, uint64_t passes) {
                      (unsigned long long)sh.mismatch[0], (unsigned long long)sh.mismatch[1], (unsigned long long)sh.mismatch[2],
                      (unsigned long long)sh.mismatch[3], (unsigned long long)sh.mismatch[4], (unsigned long long)sh.mismatch[5],
                      (unsigned long long)sh.mismatch[6], (unsigned long long)sh.fallbackFrames);
+            {   // phase 118: the viewport / scissor cache (cumulative) + the forward MVP copies the throttle skipped (this window)
+                const size_t u7 = strlen(buf);
+                if (u7 < cap)
+                    snprintf(buf + u7, cap - u7, " | viewport cache (phase 118): %llu records from it, %llu verify mismatches",
+                             (unsigned long long)DidShadow::RsCacheHits(), (unsigned long long)DidShadow::RsCacheMismatch());
+            }
             // phase 93: the PS / OM bank (did_shadow_ps): forward draws (FwdOnDraw) and PS records from it, its AddRefs, its verify
             const size_t u6 = strlen(buf);
             if (u6 < cap && !g_didShadowPsOn) {
@@ -23566,7 +23708,7 @@ enum MenuRowId {
     MR_FXPOWER, MR_FXREADER, MR_FXLIGHT, MR_FXROOF, MR_FXWATER, MR_FXOUTSIDE, MR_FXCUTOUT,     //   only (112: the wire rows moved here)
     MR_SHARPPRESET, MR_SHARP, MR_SHARPTYPE, MR_WIDTH, MR_SHARPHALO, MR_SHARPLUMA,              // phase 112c: the Sharpen preset first,
                                                                                                //   its 5 rows shown with Custom only
-    MR_LOD, MR_LODCUT, MR_AREA,                                                                // (105a Steady own shadow, 109d Thin
+    MR_LOD, MR_LODCUT, MR_AREA, MR_AREAGAZE,                                                                // (105a Steady own shadow, 109d Thin
                                                                                                //   pole fix: in the fix rows above)
     MR_MOTGRP, MR_DRAWIDS, MR_MIRROR, MR_MIRTURNS, MR_MBLUR,       // phase 100: + Motion blur (flat)
     MR_FRGRP, MR_CPU, MR_CPUPIN, MR_FPSCAP, MR_REFLEX, MR_VRFPSCAP,
@@ -23590,7 +23732,7 @@ static_assert(MR_COUNT <= TuningMenu::kMaxRows, "tuning menu: too many rows");
 // settings"), `titleAll` = the name with dlaa.ini menu_show_all = 1 (both modes' rows: the mode word kept), nullptr = the same
 struct MenuGroupDef { int header, last; const wchar_t* title; const wchar_t* titleAll; };
 constexpr MenuGroupDef kMenuGroups[] = {
-    { MR_PICGRP,   MR_AREA,     N_(L"Picture"), nullptr },   // phase 43 / 84
+    { MR_PICGRP,   MR_AREAGAZE, N_(L"Picture"), nullptr },   // phase 43 / 84 / 117
     { MR_MOTGRP,   MR_MBLUR,    N_(L"Motion and mirrors"), nullptr },   // phase 43 / 84 / 100
     { MR_FRGRP,    MR_VRFPSCAP, N_(L"Frame rate"), nullptr },   // phase 52 / 84 (was "Frame rate and CPU")
     { MR_VRPGRP,   MR_VECTORXR, N_(L"Performance"), N_(L"VR performance") },   // phase 43 / 84 (+ OFXR / VectorXR); 85: mode word off
@@ -23601,7 +23743,7 @@ constexpr MenuGroupDef kMenuGroups[] = {
     { MR_BUGGRP,   MR_CAPNOW,   N_(L"Bug report"), nullptr },         // phase 89d (Log detail moved in here)
 };
 constexpr int kMenuGroupCount = (int)(sizeof(kMenuGroups) / sizeof(kMenuGroups[0]));
-static_assert(MR_PICGRP + 1 == MR_PICFIX && MR_AREA + 1 == MR_MOTGRP && MR_MOTGRP + 1 == MR_DRAWIDS && MR_MBLUR + 1 == MR_FRGRP &&
+static_assert(MR_PICGRP + 1 == MR_PICFIX && MR_AREAGAZE + 1 == MR_MOTGRP && MR_MOTGRP + 1 == MR_DRAWIDS && MR_MBLUR + 1 == MR_FRGRP &&
               MR_FRGRP + 1 == MR_CPU && MR_VRFPSCAP + 1 == MR_VRPGRP && MR_VRPGRP + 1 == MR_TURBO && MR_VECTORXR + 1 == MR_UIGRP &&
               MR_UIGRP + 1 == MR_UISET && MR_UIRESET + 1 == MR_FPS && MR_FPSGRP + 1 == MR_FPSX && MR_FPSDIST + 1 == MR_PANELGRP &&
               MR_PANELGRP + 1 == MR_POSX && MR_FACE + 1 == MR_CMPGRP && MR_CMPGRP + 1 == MR_DLAA && MR_PRETM + 1 == MR_BUGGRP &&
@@ -23681,6 +23823,10 @@ const wchar_t* const kMenuDesc[] = {
     L"follows the row above. Works only while Texture sharpness is not 0. Almost no cost."),
     N_(L"VR: only the middle of each eye gets DLAA (20 to 100 %); the edge keeps the game's picture. Lower it to afford a heavier "
     L"model or win frame rate; 40 % costs about 40 % of the model. Also sets the garage / main-menu truck."),
+    // phase 117 (MR_AREAGAZE)
+    N_(L"VR with eye tracking: the DLAA area moves with your eyes, so what you look at is always smooth. It stays put while you look "
+    L"inside its middle and slides along when you look further out. Without an eye tracker it stays in the middle. Works only with a "
+    L"DLAA area below 100 %. No extra cost."),
     // phase 43: menu categories (Motion and mirrors)
     N_(L"How moving parts and truck mirrors are handled by DLAA. Right opens the group, Left closes it; it starts closed every time the "
     L"menu opens."),
@@ -23886,6 +24032,7 @@ enum MenuMode : int { kMmBoth = 0, kMmFlat = 1, kMmVr = 2 };
 constexpr int MenuRowMode(int id) {
     switch (id) {
     case MR_AREA: case MR_VRFPSCAP:
+    case MR_AREAGAZE:                                     // phase 117: the gaze-following DLAA area (VR)
     case MR_FXOUTSIDE:                                    // phase 112: outside_aa works only with a DLAA area below 100 % (VR)
     case MR_TURBO: case MR_VRS: case MR_VRSPRESET: case MR_VRSSIZE: case MR_VRSPASS: case MR_VRSSTR: case MR_VRSEYE: case MR_HMASK: case MR_OFXR:
     case MR_VECTORXR:
@@ -24381,6 +24528,20 @@ void StepMotionBlur(int dir, uint64_t n) {
         g_mblurPct ? "flat main view: the DLAA result is smeared along each pixel's own motion vector (own truck stays sharp)"
                    : "off: no blur");
     PlayTones(1, g_mblurPct ? 400 + 8 * g_mblurPct : 300, 120, 0);
+}
+// phase 117: the menu's "DLAA area follows eyes" row -- dlaa.ini dlaa_area_gaze live. The OpenXR eye gaze extension is only asked
+// for at the game's start (with this, Foveated rendering or its eye tracking on): switched on later, the row says "restart the game".
+void ToggleAreaGaze(uint64_t n) {
+    g_areaGaze = g_areaGaze ? 0 : 1;
+    SceneDlaa::SetMoveKeep(g_areaGaze != 0);
+    VrsEyeApply();
+    Log("DLAA area follows eyes (phase 117): %s (dlaa_area_gaze=%d, tuning menu, Present #%llu) -- %s", g_areaGaze ? "ON" : "OFF",
+        g_areaGaze, (unsigned long long)n,
+        !g_areaGaze ? "the rect goes back to the optical centre (one history reset per eye)"
+        : g_vrsEyeFake ? "FAKE gaze (vrs_eye_fake = 1)"
+        : !g_vrsEyeAtStart ? "the OpenXR eye gaze extension was not requested at this start: save (Shift+F12) and restart the game"
+        : "from the next frame the rect is dragged by the gaze (optical centre while there is none)");
+    PlayTones(1, g_areaGaze ? 1200 : 300, 150, 0);
 }
 // ---- phase 89d: the Bug report rows ----
 int CaptureModeNow() { return g_reportAll ? BugReport::kCaptureFull : g_captureMode; }
@@ -25009,6 +25170,8 @@ void ResetSettings(uint64_t n) {
     HmApplyConfig();
     // (phase 49's glow bias mask at full strength: a Picture fix, set above)
     g_mblurPct = 0;                                      // phase 100: motion blur off
+    g_areaGaze = 0;                                      // phase 117: the DLAA area at the optical centre
+    SceneDlaa::SetMoveKeep(false);
     g_mblurShow = false;
     SceneDlaa::SetMotionBlurShow(false);
     SceneDlaa::SetMotionBlur(0);
@@ -25075,6 +25238,7 @@ void ResetSettings(uint64_t n) {
         "xr_hidden_mask",                                                                               // phase 40
         "dlss_bias_mask",                                                                               // phase 49
         "motion_blur", "motion_blur_show",                                                              // phase 100 / 100b
+        "dlaa_area_gaze",                                                                               // phase 117
         "rewind_secs", "capture_mode", "capture_keep", "report_all",                                    // phase 89d
         "cpu_pcore", "cpu_priority", "cpu_no_throttle",                                                 // phase 54
         "cpu_cache_pin",                                                                                // phase 87 (menu row)
@@ -25624,6 +25788,7 @@ void MenuPerfCosts(TuningMenu::Panel& p, bool vr, int sel, wchar_t* sent, size_t
     if (!vr)          txt(MR_AREA, L"-");
     else if (!dlaaOn) txt(MR_AREA, TR(L"off"));
     else              cell(MR_AREA, cpuS(cpuNgx), gpuS(MG_NGX));   // (the area % is in the value column)
+    if (vr && g_areaGaze) txt(MR_AREAGAZE, L"-"); else txt(MR_AREAGAZE, TR(L"off"));   // phase 117: no cost of its own
     if (partOn) cell(MR_DRAWIDS, cpuS(cpuParts), gpuS(MG_PART)); else txt(MR_DRAWIDS, TR(L"off"));
     if (mirOn) cell(MR_MIRROR, cpuS(cpuMir), gpuS(MG_MIR));      else txt(MR_MIRROR, TR(L"off"));
     // phase 41: the mirrors' cost as it is now (in turns: about half of the same row's figure without)
@@ -25805,6 +25970,12 @@ void MenuPerfCosts(TuningMenu::Panel& p, bool vr, int sel, wchar_t* sent, size_t
                                  L"Press its key to try again."), (double)g_fwdBudgetMs);
         else if (!fwdOn) swprintf(sent, sentCap, TRF(L"Off now: costs nothing."));
         else if ((fig = both(cpuFwd, MG_FWD))) swprintf(sent, sentCap, TRF(L"Costs %ls per frame now; off saves it."), fig);
+        break;
+    case MR_AREAGAZE:                                     // phase 117
+        if (!g_areaGaze)                   swprintf(sent, sentCap, TRF(L"Off now: the DLAA area stays in the middle."));
+        else if (g_vrsEyeFake)             swprintf(sent, sentCap, TRF(L"Fake gaze (vrs_eye_fake = 1): the area circles slowly, a test."));
+        else if (!g_vrsEyeAtStart)         swprintf(sent, sentCap, TRF(L"Save (Shift+F12) and restart the game: eye tracking starts with the game."));
+        else                               swprintf(sent, sentCap, TRF(L"No extra cost. No eye tracker = the area stays in the middle."));
         break;
     case MR_MBLUR:                                        // phase 100
         if (vr)                            swprintf(sent, sentCap, TRF(L"Greyed in VR: motion blur is flat only."));
@@ -26775,6 +26946,10 @@ void MenuBuildPanel(TuningMenu::Panel& p) {
     MenuRow(p, MR_AREA, all ? TR(L"DLAA area (VR)") : TR(L"DLAA area"), pair(KA_AREA_DOWN, KA_AREA_UP), vr ? nullptr : NA_("VR only"), !vr);
     if (vr) swprintf(p.rows[MR_AREA].value, kV, L"%d %%", SceneDlaa::Area());
     else    swprintf(p.rows[MR_AREA].value, kV, TRF(L"100 %% (flat)"));
+    MenuRow(p, MR_AREAGAZE, all ? TR(L"DLAA area follows eyes (VR)") : TR(L"DLAA area follows eyes"), "dlaa.ini dlaa_area_gaze",   // phase 117
+            vr ? nullptr : NA_("VR only"), !vr || SceneDlaa::Area() >= 100);
+    swprintf(p.rows[MR_AREAGAZE].value, kV, L"%ls", !g_areaGaze ? TR(L"off")
+             : (!g_vrsEyeAtStart && !g_vrsEyeFake) ? TR(L"on (restart the game)") : TR(L"on"));
     groupRow(MR_MOTGRP, MenuGroupTitle(MR_MOTGRP));      // phase 43: menu categories
     MenuRow(p, MR_DRAWIDS, TR(L"Track moving parts"), KeyNameUi(KA_DRAWID_TOGGLE), nullptr, false);
     swprintf(p.rows[MR_DRAWIDS].value, kV, L"%ls", g_objMode == 2 ? TR(L"on") : (g_objMode == 1 ? TR(L"old stencil ids") : TR(L"off")));
@@ -27302,6 +27477,7 @@ void MenuChange(int row, int dir, bool repeat, uint64_t n) {
     case MR_LOD:    StepLodBias(dir, n); break;
     case MR_LODCUT:  StepLodCutout(dir, n); break;
     case MR_AREA:    StepArea(dir, n); break;               // flat: refuses with its low beep
+    case MR_AREAGAZE: ToggleAreaGaze(n); break;             // phase 117: off / on, Left and Right both switch
     case MR_DRAWIDS: ToggleDrawIds(n); break;
     case MR_MIRROR:  CycleMirrors(n, dir, vr); break;       // v0.10.2: seven states (Alt+F6 stays on / off)
     case MR_WIREMV:    ToggleMvDilate(n); break;          // phase 69: on / off (Alt+F10)
@@ -31144,6 +31320,10 @@ bool DlaaOffFilePresent() {
 //                                  only, also the VR menu / truck-preview units since phase 15): DLAA runs on a rect of this % of
 //                                  the eye image's width AND height, centred on the eye's optical centre. Start
 //                                  state; v0.6.5 Shift+F5/F6 change it live in 10 % steps (Shift+F12 saves)
+//   dlaa_area_gaze                 0/1 (default 0, phase 117, VR): the DLAA rect follows the gaze (headsets with an eye tracker,
+//                                  or vrs_eye_fake); it stays while you look inside its inner half and is dragged beyond. The DLSS
+//                                  history is kept across the moves. Without a tracker = 0. Menu row "DLAA area follows eyes".
+//   dlaa_area_outline              0/1 (default 0, phase 117b, debug, dlaa.ini only): a thin red frame on each eye's DLAA rect.
 //   dlaa_area_feather              int 0..512 px (default 96, v0.6.4): blend ramp at the rect edges inside the image
 //                                  (render px; v0.7.0 upscale: scaled per axis to output px)
 //   dlss_upscale                   0/1 (default 1, v0.7.0): DLSS upscaling from the scene size (r_scale_x / r_scale_y)
@@ -31364,6 +31544,8 @@ void LoadConfig() {
             if (!strcmp(key, "dlss_bias_mask"))     { g_biasCfg = v < 0 ? 0 : (v > 100 ? 100 : (int)v); continue; }   // phase 49 (112: a Picture fix)
             if (!strcmp(key, "motion_blur"))        { g_mblurPct = MotionBlur::ClampPct((int)v); continue; }   // phase 100
             if (!strcmp(key, "motion_blur_show"))   { g_mblurShow = v > 0; continue; }                        // phase 100b
+            if (!strcmp(key, "dlaa_area_gaze"))     { g_areaGaze = v != 0 ? 1 : 0; continue; }               // phase 117
+            if (!strcmp(key, "dlaa_area_outline"))  { g_areaOutline = v != 0 ? 1 : 0; continue; }            // phase 117b (debug)
             if (!strcmp(key, "shadow_lock"))        { g_slCfg = g_slUser = v != 0 ? 1 : 0; continue; }        // phase 103 (105a: + menu row)
             // phase 112 (after the loop); 112c: picture_preset, the old key picture_fixes still read (the new one wins when both are
             // there: picOld below), the old value standard = recommended
@@ -32079,6 +32261,9 @@ void LoadConfig() {
     if (g_mblurShow && g_mblurPct < MotionBlur::kMaxPct) g_mblurShow = false;   // phase 100b: the pink view is the row's 200 % step
     SceneDlaa::SetMotionBlur(g_mblurPct);               // phase 100
     SceneDlaa::SetMotionBlurShow(g_mblurShow);
+    SceneDlaa::SetMoveKeep(g_areaGaze != 0);            // phase 117
+    Log("DLAA area follows eyes (phase 117): dlaa_area_gaze=%d -- %s", g_areaGaze, g_areaGaze ? "VR: the DLAA rect is dragged by the gaze "
+        "(eye tracker or vrs_eye_fake; the optical centre without one), history kept across the moves" : "off: the rect stays at the optical centre");
     Log("motion blur (phase 100): motion_blur=%d %%%s -- %s", g_mblurPct, g_mblurShow ? " + pink test view" : "",
         g_mblurPct ? "flat main view only (never VR, mirrors, "
         "menu preview)" : "off");
@@ -32577,8 +32762,8 @@ DWORD WINAPI SetupThread(LPVOID) {
         // phase 59: the eye gaze extension is asked for at the start only. phase 59g (issue #21): also when Foveated rendering is on,
         // so the menu's Foveated eye tracking row works without a restart. Harmless while eye tracking is off: a runtime that
         // refuses it gets the game's own create again, and the gaze is only located while it is used (VrsEyeApply).
-        g_vrsEyeAtStart = ((g_vrsEye || g_vrsOn) && !g_vrsEyeFake) ? 1 : 0;
-        XrHook::EyeGazeRequest(g_vrsEyeAtStart != 0, g_vrsEye != 0);   // phase 59g: blind try (unlisted) only with eye tracking on
+        g_vrsEyeAtStart = ((g_vrsEye || g_vrsOn || g_areaGaze) && !g_vrsEyeFake) ? 1 : 0;   // phase 117: + dlaa_area_gaze
+        XrHook::EyeGazeRequest(g_vrsEyeAtStart != 0, g_vrsEye != 0 || g_areaGaze != 0);   // phase 59g: blind try (unlisted) only with eye tracking on
         VrsEyeApply();
         XrHook::Install();
         Log("hidden area mask (phase 40): xr_hidden_mask=%d (%s)", g_xrHiddenMask, g_xrHiddenMask
@@ -32875,12 +33060,25 @@ DWORD WINAPI SetupThread(LPVOID) {
                 }
                 if (pc1) pc1->Release();
             }
+            // phase 118 (CPU audit): the viewport / scissor cache -- RSSetScissorRects (45) hooked here, RSSetViewports (44) is already;
+            // both join the liveness targets (a foreign re-hook of either drops the shadow and the record reads the getters). Without
+            // both the cache stays off (the getters per record, as before).
+            bool rsOk = ok && oRSSetViewports != nullptr;
+            rsOk = rsOk && HookFn("RSSetScissorRects", cvtbl[45], reinterpret_cast<void*>(&hkRSSetScissorRects),
+                                  reinterpret_cast<void**>(&oRSSetScissorRects));
             if (ok) {
                 int allIdx[24] = {};
                 void* allTgt[24] = {};
                 int an = 0;
                 for (int k = 0; k < n && an < 24; ++k) { allIdx[an] = idx[k]; allTgt[an] = tgt[k]; ++an; }
                 for (int k = 0; k < psN && an < 24; ++k) { allIdx[an] = psIdx[k]; allTgt[an] = psTgt[k]; ++an; }
+                if (rsOk && an + 2 <= 24) {
+                    allIdx[an] = 44; allTgt[an] = cvtbl[44]; ++an;
+                    allIdx[an] = 45; allTgt[an] = cvtbl[45]; ++an;
+                }
+                DidShadow::SetRsTracked(rsOk);
+                Log("MV draw-ids shadow (phase 118): viewport / scissor cache %s", rsOk ? "ON (RSSetScissorRects hooked; RSGetViewports + "
+                    "RSGetScissorRects only after a set)" : "off (a hook is missing: the getters per record)");
                 DidShadow::SetHookTargets(allIdx, allTgt, an);
                 DidShadow::Configure(true, verify, groups);
                 g_didShadowOn = true;

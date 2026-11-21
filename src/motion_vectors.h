@@ -701,8 +701,12 @@ public:
     // R_world[0..15], R_cabin[16..31], stats[32..47], R_ego[48..63], InvRow3[64..67], ego info[68..71]) as
     // left by the last Generate(). Uses its own staging buffer.
     bool ReadSolveBlocking(ID3D11DeviceContext* ctx, float out[kSolveFloats]);
+    // phase 117 (dlaa_area_gaze): added to every MV pass B writes (crop px) -- the crop origin moved by (x, y) since the unit's last
+    // Run, so last frame's history sits (x, y) further than the plain reprojection says. The caller sets it before each Generate.
+    void SetMvBias(float x, float y) { m_mvBiasX = x; m_mvBiasY = y; }
 
 private:
+    float m_mvBiasX = 0.0f, m_mvBiasY = 0.0f;
     void DebugReadback(ID3D11DeviceContext* ctx, const CandidateRecord& cur);
     void SolveReadback(ID3D11DeviceContext* ctx);
     void RingStep(ID3D11DeviceContext* ctx);

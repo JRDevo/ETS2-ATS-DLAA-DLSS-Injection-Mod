@@ -9,6 +9,7 @@
 #include "game_taa.h"                                  // phase 82: GameTaa::SplitX
 #include "log.h"
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -1328,6 +1329,7 @@ int   SceneDlaa::s_sharpHalo = 0;        // phase 104 dlaa.ini sharp_halo (0..50
 bool  SceneDlaa::s_sharpLuma = false;    // phase 104 dlaa.ini sharp_luma (default 0 = per channel)
 int   SceneDlaa::s_biasPct = 100;         // phase 49 dlaa.ini dlss_bias_mask (default 100 %; 0 = off)
 int   SceneDlaa::s_area = 100;           // v0.6.4 dlaa.ini dlaa_area (default 100 = whole image; clamp kAreaMin (10)..100)
+bool     SceneDlaa::s_moveKeep = false;     // phase 117: dlaa_area_gaze -- a rect move keeps the history (SetMoveKeep)
 uint32_t SceneDlaa::s_rectMoves = 0;     // phase 91: every unit's rect moves (RectMoves)
 int   SceneDlaa::s_feather = 96;         // v0.6.4 dlaa.ini dlaa_area_feather (default 96 px; clamp 0..512)
 bool  SceneDlaa::s_hdrLinear = true;     // v0.8.0 dlaa.ini dlss_hdr (default 1 = IsHDR for HDR units)
@@ -1934,7 +1936,22 @@ bool SceneDlaa::Run(ID3D11DeviceContext* ctx, ID3D11Texture2D* tonemap, ID3D11Te
                 rx, ry, cw, ch, td.Width, td.Height, oxc, oyc, ow, oh, outW, outH);
     }
     m_oxc = oxc; m_oyc = oyc;                          // (an output move follows the render rect move below)
-    if (rx != m_rx || ry != m_ry) {
+    float mvBiasX = 0.0f, mvBiasY = 0.0f;              // phase 117: the rect move the MVs carry (0 = none)
+    // phase 117 (dlaa_area_gaze, SetMoveKeep): a moved rect of the same size whose old and new windows still overlap by at least
+    // half on each axis KEEPS the history -- this Run's MVs get the origin delta added (CameraMv::SetMvBias), so NGX finds last
+    // frame's pixels where they really are in the old window. Only with the MVs this Run (useMv) and not on the menu units; a
+    // larger jump, a resize or no MVs resets as before.
+    const bool moved = rx != m_rx || ry != m_ry;
+    const int dxMove = (int)rx - (int)m_rx, dyMove = (int)ry - (int)m_ry;
+    if (moved && s_moveKeep && useMv && !m_menuUnit && !building && (uint32_t)std::abs(dxMove) * 2u <= m_w &&
+        (uint32_t)std::abs(dyMove) * 2u <= m_h) {
+        mvBiasX = (float)dxMove;
+        mvBiasY = (float)dyMove;
+        m_rx = rx; m_ry = ry;
+        ++m_keptMoves;
+        if (!m_menuUnit) ++s_rectMoves;                // phase 91: the Mix scissor draws full for a frame
+        m_park.resetPending = true;                    // the parked set's history is not carried
+    } else if (moved) {
         // The optical centre was (re-)adopted: same crop size, new origin. DLSS history belongs to the old
         // pixel window -> treated like a resize for the history (reset), textures / feature kept.
         static int moveLogs = 0;                       // both eyes; a stable headset logs 1 move per eye
@@ -2025,6 +2042,7 @@ bool SceneDlaa::Run(ID3D11DeviceContext* ctx, ID3D11Texture2D* tonemap, ID3D11Te
         const bool noCand = !cand->Ready() || cand->Count(0) + cand->Count(1) == 0;
         {
             CpuProf::Block cpbMv(CpuProf::kBMvGen);    // phase 31 CPU profiler
+            m_cam.SetMvBias(mvBiasX, mvBiasY);         // phase 117: the kept rect move (0, 0 = none)
             mvDone = m_cam.Generate(ctx, m_w, m_h, m_rx, m_ry, m_fullW, m_fullH, *cand, twinSrv,
                                     m_depthR32Uav.Get(), m_mvUav.Get(), &fs, candBad, objs, objs ? stencilSrv : nullptr,
                                     fwdSrv, didRec, didSrv, didFwd, fwdShiftRun, fwdIdSrv);
@@ -2056,6 +2074,7 @@ bool SceneDlaa::Run(ID3D11DeviceContext* ctx, ID3D11Texture2D* tonemap, ID3D11Te
         const float zero[4] = { 0, 0, 0, 0 };
         ctx->ClearUnorderedAccessViewFloat(m_mvUav.Get(), zero);
     }
+    if (!mvDone && (mvBiasX != 0.0f || mvBiasY != 0.0f)) reset = true;   // phase 117: a kept rect move needs its MVs (none = reset)
     m_stillActive = still;                             // v0.10.0 phase 17
     if (still) ++m_stillFrames;
     if (m_timing) GpuMark(ctx, 3);                     // after MV

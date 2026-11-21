@@ -491,6 +491,14 @@ msgstr ""
 #. Description of the selected row (up to 4 lines together with the cost sentence)
 #: src/inject.cpp
 msgid ""
+"VR with eye tracking: the DLAA area moves with your eyes, so what you look at is always smooth. "
+"It stays put while you look inside its middle and slides along when you look further out. Without "
+"an eye tracker it stays in the middle. Works only with a DLAA area below 100 %. No extra cost."
+msgstr ""
+
+#. Description of the selected row (up to 4 lines together with the cost sentence)
+#: src/inject.cpp
+msgid ""
 "How moving parts and truck mirrors are handled by DLAA. Right opens the group, Left closes it; it "
 "starts closed every time the menu opens."
 msgstr ""
@@ -1519,6 +1527,30 @@ msgstr ""
 #. Description of the selected row (up to 4 lines together with the cost sentence)
 #: src/inject.cpp
 #, c-format
+msgid "Off now: the DLAA area stays in the middle."
+msgstr ""
+
+#. Description of the selected row (up to 4 lines together with the cost sentence)
+#: src/inject.cpp
+#, c-format
+msgid "Fake gaze (vrs_eye_fake = 1): the area circles slowly, a test."
+msgstr ""
+
+#. Description of the selected row (up to 4 lines together with the cost sentence)
+#: src/inject.cpp
+#, c-format
+msgid "Save (Shift+F12) and restart the game: eye tracking starts with the game."
+msgstr ""
+
+#. Description of the selected row (up to 4 lines together with the cost sentence)
+#: src/inject.cpp
+#, c-format
+msgid "No extra cost. No eye tracker = the area stays in the middle."
+msgstr ""
+
+#. Description of the selected row (up to 4 lines together with the cost sentence)
+#: src/inject.cpp
+#, c-format
 msgid "Greyed in VR: motion blur is flat only."
 msgstr ""
 
@@ -2516,6 +2548,21 @@ msgstr ""
 
 #. Setting / action name column (about 26 Latin characters)
 #: src/inject.cpp
+msgid "DLAA area follows eyes (VR)"
+msgstr ""
+
+#. Setting / action name column (about 26 Latin characters)
+#: src/inject.cpp
+msgid "DLAA area follows eyes"
+msgstr ""
+
+#. Value column (about 20 Latin characters)
+#: src/inject.cpp
+msgid "on (restart the game)"
+msgstr ""
+
+#. Setting / action name column (about 26 Latin characters)
+#: src/inject.cpp
 msgid "Track moving parts"
 msgstr ""
 
@@ -2756,11 +2803,6 @@ msgstr ""
 #. Value column (about 20 Latin characters)
 #: src/inject.cpp
 msgid "on (fake gaze)"
-msgstr ""
-
-#. Value column (about 20 Latin characters)
-#: src/inject.cpp
-msgid "on (restart the game)"
 msgstr ""
 
 #. Value column (about 20 Latin characters)

@@ -587,6 +587,12 @@ void STDMETHODCALLTYPE hPsCb1(ID3D11DeviceContext1* c, UINT s, UINT n, ID3D11Buf
 }
 void STDMETHODCALLTYPE hBs(ID3D11DeviceContext* c, ID3D11BlendState* b, const FLOAT* f, UINT m) { oBs(c, b, f, m); DidShadow::NoteBs(c, b); }
 void STDMETHODCALLTYPE hDss(ID3D11DeviceContext* c, ID3D11DepthStencilState* d, UINT r) { oDss(c, d, r); DidShadow::NoteDss(c, d); }
+// phase 118: the viewport / scissor cache's generation (inject.cpp: hkRSSetViewports / hkRSSetScissorRects bump it at entry)
+typedef void (STDMETHODCALLTYPE* VpFn)(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*);
+typedef void (STDMETHODCALLTYPE* ScFn)(ID3D11DeviceContext*, UINT, const D3D11_RECT*);
+VpFn oVp; ScFn oSc;
+void STDMETHODCALLTYPE hVp(ID3D11DeviceContext* c, UINT n, const D3D11_VIEWPORT* v) { DidShadow::BumpRs(); oVp(c, n, v); }
+void STDMETHODCALLTYPE hSc(ID3D11DeviceContext* c, UINT n, const D3D11_RECT* r) { DidShadow::BumpRs(); oSc(c, n, r); }
 void Rehook(void* ctx);
 void STDMETHODCALLTYPE hClr(ID3D11DeviceContext* c) { oClr(c); if (!g_mut) DidShadow::Invalidate(c, DidShadow::kKClearState); }
 void STDMETHODCALLTYPE hEcl(ID3D11DeviceContext* c, ID3D11CommandList* l, BOOL r) {
@@ -614,16 +620,17 @@ bool Install(ID3D11DeviceContext1* ctx) {
     const bool ok = Patch(vt, 7, &hCb, &oCb) && Patch(vt, 11, &hVs, &oVs) && Patch(vt, 17, &hIl, &oIl) && Patch(vt, 18, &hVb, &oVb) &&
                     Patch(vt, 19, &hIb, &oIb) && Patch(vt, 26, &hSmp, &oSmp) && Patch(vt, 43, &hRs, &oRs) &&
                     Patch(vt, 58, &hEcl, &oEcl) && Patch(vt, 110, &hClr, &oClr) && Patch(vt, 119, &hCb1, &oCb1) &&
-                    Patch(vt, 131, &hSwap, &oSwap);
-    static const int idx[17] = { 7, 11, 17, 18, 19, 26, 43, 58, 110, 119, 131, 9, 10, 16, 35, 36, 123 };
-    void* const exp[17] = { (void*)&hCb, (void*)&hVs, (void*)&hIl, (void*)&hVb, (void*)&hIb, (void*)&hSmp, (void*)&hRs, (void*)&hEcl,
-                            (void*)&hClr, (void*)&hCb1, (void*)&hSwap,
+                    Patch(vt, 131, &hSwap, &oSwap) && Patch(vt, 44, &hVp, &oVp) && Patch(vt, 45, &hSc, &oSc);   // 118: + 44 / 45
+    static const int idx[19] = { 7, 11, 17, 18, 19, 26, 43, 58, 110, 119, 131, 44, 45, 9, 10, 16, 35, 36, 123 };
+    void* const exp[19] = { (void*)&hCb, (void*)&hVs, (void*)&hIl, (void*)&hVb, (void*)&hIb, (void*)&hSmp, (void*)&hRs, (void*)&hEcl,
+                            (void*)&hClr, (void*)&hCb1, (void*)&hSwap, (void*)&hVp, (void*)&hSc,
                             (void*)&hPs, (void*)&hPsSmp, (void*)&hPsCb, (void*)&hBs, (void*)&hDss, (void*)&hPsCb1 };   // phase 93
     bool okPs = true;
     if (g_didShadowPs)                                  // phase 93: the PS / OM bank's Set calls
         okPs = Patch(vt, 9, &hPs, &oPs) && Patch(vt, 10, &hPsSmp, &oPsSmp) && Patch(vt, 16, &hPsCb, &oPsCb) &&
                Patch(vt, 35, &hBs, &oBs) && Patch(vt, 36, &hDss, &oDss) && Patch(vt, 123, &hPsCb1, &oPsCb1);
-    DidShadow::SetHookTargets(idx, exp, g_didShadowPs ? 17 : 11);
+    DidShadow::SetHookTargets(idx, exp, g_didShadowPs ? 19 : 13);
+    DidShadow::SetRsTracked(ok);                        // phase 118: the viewport / scissor cache (as inject.cpp)
     return ok && okPs;
 }
 // The runtime rewrites the immediate context's (per-object, writable) vtable on ExecuteCommandList / SwapDeviceContextState
@@ -640,6 +647,7 @@ void Rehook(void* ctx) {
     re(7, (void*)oCb, (void*)&hCb); re(11, (void*)oVs, (void*)&hVs); re(17, (void*)oIl, (void*)&hIl); re(18, (void*)oVb, (void*)&hVb);
     re(19, (void*)oIb, (void*)&hIb); re(26, (void*)oSmp, (void*)&hSmp); re(43, (void*)oRs, (void*)&hRs); re(58, (void*)oEcl, (void*)&hEcl);
     re(110, (void*)oClr, (void*)&hClr); re(119, (void*)oCb1, (void*)&hCb1); re(131, (void*)oSwap, (void*)&hSwap);
+    re(44, (void*)oVp, (void*)&hVp); re(45, (void*)oSc, (void*)&hSc);   // phase 118: the viewport / scissor cache
     if (g_didShadowPs) {                                // phase 93
         re(9, (void*)oPs, (void*)&hPs); re(10, (void*)oPsSmp, (void*)&hPsSmp); re(16, (void*)oPsCb, (void*)&hPsCb);
         re(35, (void*)oBs, (void*)&hBs); re(36, (void*)oDss, (void*)&hDss); re(123, (void*)oPsCb1, (void*)&hPsCb1);
@@ -8985,6 +8993,14 @@ int main(int argc, char** argv) {
                             "threads / released VB / reference hand-over / verify fallback", fl });
             AccumShadowStats();
             PrintShadowStats("whole run incl. S19");
+        }
+        {   // phase 118: the viewport / scissor cache was used and never disagreed with the getters (verify / ShadowCheck)
+            const uint64_t hits = DidShadow::RsCacheHits(), mm = DidShadow::RsCacheMismatch();
+            printf("   phase 118 viewport / scissor cache: %llu records from the cache, %llu verify mismatches\n",
+                   (unsigned long long)hits, (unsigned long long)mm);
+            tot.checks += 2;
+            if (hits == 0) { ++tot.fails; printf("   FAIL phase 118: the viewport cache was never used\n"); }
+            if (mm != 0) { ++tot.fails; printf("   FAIL phase 118: the viewport cache disagreed with the getters\n"); }
         }
         DidShadow::Shutdown();
     }
