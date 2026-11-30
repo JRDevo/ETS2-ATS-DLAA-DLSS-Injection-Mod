@@ -424,11 +424,28 @@ void OriginDiag(float4 c) {
     Cnt.InterlockedMax(226u * 4u, asuint(abs(c.y)), o);
     Cnt.InterlockedMax(227u * 4u, asuint(abs(c.w)), o);
 }
-void OriginMoverDiag(float4 c) {
+// phase 119 (issue #40, grass smears with moving parts tracking on): the first kNearSamples own-pair movers with |w| < 0.5 m
+// of the frame are listed -- Cnt [773] = how many asked for a slot, [774 + 6 s ..] = IndexCount, flags (Tab .z), |w|, x, y, the
+// probe deviation (px) -- so the log names them: camera-relative grass batches (IndexCount 3360..19830, small |x|) that missed
+// the origin-free rule, or real camera-attached parts (own truck mirrors / arms: large |x|).
+void OriginMoverDiag(float4 c, uint ic, uint flags, float dev) {
     if (!all(isfinite(c))) return;
     uint o;
     Cnt.InterlockedMax(228u * 4u, ~asuint(abs(c.w)), o);
-    if (abs(c.w) < 0.5) Cnt.InterlockedAdd(229u * 4u, 1u, o);
+    if (abs(c.w) < 0.5) {
+        Cnt.InterlockedAdd(229u * 4u, 1u, o);
+        uint s;
+        Cnt.InterlockedAdd(773u * 4u, 1u, s);
+        if (s < 8u) {
+            uint b = (774u + s * 6u) * 4u;
+            Cnt.Store(b, ic);
+            Cnt.Store(b + 4u, flags);
+            Cnt.Store(b + 8u, asuint(abs(c.w)));
+            Cnt.Store(b + 12u, asuint(c.x));
+            Cnt.Store(b + 16u, asuint(c.y));
+            Cnt.Store(b + 20u, asuint(dev));
+        }
+    }
 }
 bool OriginFree(float4x4 m) { return OriginFreeCol(Col3(m)); }
 // v0.10.0 phase 19 MVP SHAPE (ATS VR car, captures/dlaa_inject_ats_v0100p17_vr.log, three Alt+F8 dumps): the car interior's four
@@ -1026,7 +1043,7 @@ void ResolveDraw(uint i, float4x4 R) {
                     float3 pd = float3(asfloat(pt.x), asfloat(pt.y), asfloat(pt.z));
                     ok = pt.w == 1u && length(disp - pd) <= Params2.x + 0.25 * length(pd);
                 }
-                if (ok) { state = 3u; R = LoadMW(Work, kRd + i * 64u); OriginMoverDiag(Col3(Mc)); }
+                if (ok) { state = 3u; R = LoadMW(Work, kRd + i * 64u); OriginMoverDiag(Col3(Mc), e1.z & 0xFFFFFFu, e.z, dev); }
                 else { state = 1u; Cnt.InterlockedAdd(36u, 1u, old0); StatReset(i); }   // phase 14: a track reject moves
             }
         }
@@ -5297,6 +5314,7 @@ void DrawIdMv::Poll(ID3D11DeviceContext* ctx) {
         for (int q = 0; q < 8; ++q) m_stats.instHist[q] += c[216 + q];
         m_stats.originDepthOnly += c[224];               // round 7: the origin-free rule's depth-only / lateral split
         m_stats.originMoverNear += c[229];
+        NearMoverAdd(c);                                 // phase 119 (issue #40): the listed near-origin movers
         for (int q = 0; q < 3; ++q) {                    //   max |x|, |y|, |w| among the origin-free draws (non-negative float bits)
             float v = 0.0f;
             memcpy(&v, &c[225 + q], 4);
@@ -6592,6 +6610,55 @@ void DrawIdMv::DumpPoll(ID3D11DeviceContext* ctx) {
 //   +80 / +84 ndc | +88 G-buffer ids (ObjInfo.w) | +92 all ids (ObjInfo.z)
 // flags: 1 forward won, 2 the id is valid, 4 a mover R was used, 8 that R = the G-buffer mover under a forward pixel (per-pixel
 // attach), 16 cabin layer (d >= 0.9), 32 per-draw ids on, 64 ego R, 128 stencil id R (mode 1), 256 forward depth >= 0.9 (ignored)
+// phase 119 (issue #40): the near-origin own-pair movers the shader listed (Cnt [773..821], see OriginMoverDiag)
+void DrawIdMv::NearMoverAdd(const uint32_t* c) {
+    ++m_nearRb;
+    m_nearAsked += c[773];
+    const uint32_t n = c[773] < 8u ? c[773] : 8u;
+    for (uint32_t s = 0; s < n; ++s) {
+        const uint32_t* e = c + 774 + s * 6;
+        float w = 0, x = 0, y = 0, dev = 0;
+        memcpy(&w, &e[2], 4); memcpy(&x, &e[3], 4); memcpy(&y, &e[4], 4); memcpy(&dev, &e[5], 4);
+        if (!std::isfinite(w) || !std::isfinite(x) || !std::isfinite(y)) continue;
+        ++m_nearListed;
+        int k = -1;
+        for (int q = 0; q < kNearKeys; ++q) if (m_near[q].n && m_near[q].ic == e[0]) { k = q; break; }
+        if (k < 0) for (int q = 0; q < kNearKeys; ++q) if (!m_near[q].n) { k = q; break; }
+        if (k < 0) { ++m_nearDropped; continue; }
+        NearMover& m = m_near[k];
+        if (!m.n) { m.ic = e[0]; m.wMin = m.wMax = w; }
+        ++m.n;
+        m.flagsOr |= e[1];
+        if (w < m.wMin) m.wMin = w;
+        if (w > m.wMax) m.wMax = w;
+        if (std::fabs(x) > m.xMax) m.xMax = std::fabs(x);
+        if (std::fabs(y) > m.yMax) m.yMax = std::fabs(y);
+        if (std::isfinite(dev)) m.devSum += dev;
+    }
+}
+
+void DrawIdMv::FormatNearMovers(char* buf, size_t cap) {
+    size_t u = strlen(buf);
+    if (u >= cap) return;
+    int ord[kNearKeys], cnt = 0;
+    for (int q = 0; q < kNearKeys; ++q) if (m_near[q].n) ord[cnt++] = q;
+    std::sort(ord, ord + cnt, [this](int a, int b) { return m_near[a].n > m_near[b].n; });
+    const double rb = m_nearRb ? (double)m_nearRb : 1.0;
+    int w = snprintf(buf + u, cap - u, " | near-origin movers (phase 119, own-pair movers with |w| < 0.5 m): %.1f/frame, %llu "
+                     "listed (8 per frame max), %llu not grouped (16 keys)%s", (double)m_nearAsked / rb,
+                     (unsigned long long)m_nearListed, (unsigned long long)m_nearDropped, cnt ? ", by IndexCount:" : "");
+    if (w > 0) u += (size_t)w;
+    for (int i = 0; i < cnt && u < cap; ++i) {
+        const NearMover& m = m_near[ord[i]];
+        w = snprintf(buf + u, cap - u, " [ic %u x%u%s%s |w| %.3f..%.3f m, max |x| %.3f |y| %.3f, dev avg %.2f px]", m.ic, m.n,
+                     (m.flagsOr & 4u) ? " cabin" : "", (m.flagsOr & 256u) ? " loose" : "", (double)m.wMin, (double)m.wMax,
+                     (double)m.xMax, (double)m.yMax, m.devSum / (double)m.n);
+        if (w > 0) u += (size_t)w;
+    }
+    for (int q = 0; q < kNearKeys; ++q) m_near[q] = NearMover{};
+    m_nearAsked = m_nearListed = m_nearDropped = m_nearRb = 0;
+}
+
 void DrawIdMv::ProbeLog(const void* const* mapped) {
     const uint8_t* M = (const uint8_t*)mapped[0];
     const float* RT = (const float*)mapped[1];

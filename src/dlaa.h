@@ -46,7 +46,8 @@ public:
     // 1.5 Quality / 1.7 Balanced / 2.0 Performance / 3.0 UltraPerformance) and MVLowRes set (MV + depth stay
     // at render res, MVs in render pixels). The user's render preset goes on EVERY DLSS hint parameter.
     // v0.8.0: hdr = the colour input is LINEAR HDR (the game's RGBA16F scene with Windows HDR on): the feature is
-    // created with NVSDK_NGX_DLSS_Feature_Flags_IsHDR (AutoExposure stays on: no exposure texture). A creation flag:
+    // created with NVSDK_NGX_DLSS_Feature_Flags_IsHDR (AutoExposure stays on: no exposure texture -- phase 125: unless dlaa.ini
+    // dlss_exposure = 1, see SetExposureHint). A creation flag:
     // SceneDlaa rebuilds the unit (Shutdown + Init) whenever its HDR state changes. false = exactly the LDR path.
     bool Init(ID3D11Device* dev, uint32_t renderW, uint32_t renderH, uint32_t outW, uint32_t outH,
               bool depthInverted = false, bool hdr = false);
@@ -89,6 +90,15 @@ public:
     // NGX refuses falls back to the default model once (the existing preset fallback in Evaluate).
     static void SetMvDilate(bool on);
     static bool MvDilate();
+    // phase 125 (issue #42 test switch): dlaa.ini dlss_exposure (0 = auto, the default; 1 = hint), key_dlss_exposure live.
+    // 1 = every HDR (IsHDR) unit is created WITHOUT NVSDK_NGX_DLSS_Feature_Flags_AutoExposure and each Evaluate first computes an
+    // exposure on the GPU from that unit's own colour input (src/dlss_exposure.h: 0.18 / log-average luma, smoothed, clamped) into
+    // a 1x1 R32_FLOAT texture handed to NGX as pInExposureTexture. LDR units: unchanged in both modes. A change recreates only the
+    // HDR units, each at its next Evaluate (one create per Present, history reset). If the exposure shader is not compiled yet /
+    // failed when a unit is created, that unit stays on AutoExposure (logged) until the next change. 0: exactly the old flags +
+    // parameters, no extra GPU work.
+    static void SetExposureHint(bool on);
+    static bool ExposureHint();
 
     void SetEye(int e) { m_eye = e; }          // v0.5.7: log tag only
     // phase 82: the MVJittered creation flag a feature NOT created yet will get (a unit built while game_taa holds the jitter is created
@@ -119,11 +129,16 @@ public:
     const char* QualityName() const;
     bool Upscaling() const { return m_outW != m_width || m_outH != m_height; }
     bool Hdr() const { return m_hdr; }         // v0.8.0: the feature was created with IsHDR
+    bool ExposureHinted() const { return m_expoOn; }   // phase 125: the feature was created without AutoExposure (exposure texture)
 
 private:
     bool CreateFeature(bool depthInverted);   // (re)creates m_feature
     bool CreateFeatureOnce(bool depthInverted, int perfQuality);   // v0.7.0: one NGX create attempt
     const char* SizeText(char* buf, size_t cap) const;   // v0.7.0: "WxH native (DLAA)" / "WxH -> WxH (DLSS Q)"
+    bool EnsureExposure();                    // phase 125: shader + 1x1 texture + CB (once per device); false = not available
+    void RunExposure(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* color, bool snap);   // phase 125: GPU exposure pass
+    void ExposureStats(ID3D11DeviceContext* ctx);   // phase 125: async read-back of the value + the periodic log line
+    void ReleaseExposure();
 
     ID3D11Device*        m_dev      = nullptr;
     NVSDK_NGX_Parameter* m_params   = nullptr;
@@ -140,6 +155,22 @@ private:
     uint32_t             m_presetGen    = 0;   // preset generation m_feature was (last tried to be) created with
     int                  m_eye          = -1;
     bool                 m_quiet        = false;   // v0.7.8 pre-warm instance: no "ready" / "sharing" lines (failures still logged)
+    // phase 125 (dlss_exposure = 1): the exposure pass of this unit. All null / false in mode 0 (nothing is created).
+    bool                       m_expoAsked = false;   // dlss_exposure (hint) wanted at this feature's last create attempt
+    bool                       m_expoOn    = false;   // the feature was created without AutoExposure and gets m_expoTex
+    bool                       m_expoSnap  = true;    // the next exposure pass snaps (first evaluate of a feature / reset)
+    bool                       m_expoTried = false;   // EnsureExposure failed once on this device (no retry, logged once)
+    ID3D11ComputeShader*       m_expoCs    = nullptr;
+    ID3D11Texture2D*           m_expoTex   = nullptr; // 1x1 R32_FLOAT (UAV + SRV): the exposure NGX reads
+    ID3D11UnorderedAccessView* m_expoUav   = nullptr;
+    ID3D11Buffer*              m_expoCb    = nullptr; // uint4: sampled area w, h, snap
+    ID3D11Texture2D*           m_expoStage[4] = {};   // async read-back ring (log only)
+    bool                       m_expoBusy[4]  = {};
+    uint32_t                   m_expoHead  = 0;
+    uint32_t                   m_expoEvals = 0;       // evaluates since the last stats line
+    uint32_t                   m_expoReads = 0;       // read-backs in this window
+    double                     m_expoSum   = 0.0;
+    float                      m_expoMin   = 0.0f, m_expoMax = 0.0f, m_expoLast = 0.0f;
 };
 
 #endif // WITH_DLAA

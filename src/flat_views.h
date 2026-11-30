@@ -348,4 +348,40 @@ private:
     uint64_t m_unmapped = 0, m_beyondCap = 0, m_orderMismatch = 0, m_orderChanges = 0, m_confirms = 0, m_drops = 0;
 };
 
+// phase 121 (issue #41): VIEWS RENDERED AT DIFFERENT SCENE SIZES. NVIDIA Surround 7680x1440, ETS2 r_multimon_mode 4 with a
+// bezel-free multimon_config: the game draws the left and centre screens' scene passes at 2568x1440 but the RIGHT one at
+// 2560x1440 (each on its own D32S8 scene depth). Before phase 121 inject.cpp InspectDepth ranked the 2560x1440 G-buffer bind
+// below the 2568x1440 scene and ignored it ("secondary G-buffer view ... smaller than the scene -- mirror / extra view"), so the
+// right screen's pass never started, its blit (a 2560-wide source, not the scene size) never matched, the detector saw 2 views
+// and the right screen got no DLAA at all.
+// The rule below decides when such a lower-ranked G-buffer view is ANOTHER SCREEN's scene pass (then it becomes a scene depth
+// alias with its own size: its own pass, jitter, depth snapshot, MV pairing and -- through its own view index -- its own DLAA
+// unit at its own size) instead of a mirror / extra view:
+//  * not the scene size itself (equal sizes are the issue #9 same-size aliases), both sides non-zero;
+//  * each side within kNearPct % (at least kTolPx) of the scene's: a screen of the same rig, rounded differently by the game's
+//    per-screen FOV / bezel maths (2560 vs 2568 = 0.3 %). The mirrors are 512x256 / 512x512 / 512x1024 -- nowhere near, and a
+//    real resolution / Scaling change is far more than 1 % (it is still adopted by InspectDepth's 30-frame expiry);
+//  * the backbuffer is SEVERAL views wide (or tall): its aspect ratio is at least kMultiAspect x the scene's. A single-screen
+//    rig never qualifies (its backbuffer has the scene's aspect), so the single-screen path cannot pick up an extra pass whose
+//    blit would never come (that would shift the FIFO pairing of every later blit). Aspect-based on purpose: r_scale / Scaling
+//    multiply the scene size, not its shape.
+// Pure function (no D3D); tests/flat_views_test.cpp checks it.
+constexpr int kNearPct      = 1;     // each side within 1 % of the scene's ...
+constexpr int kMultiAspectX10 = 18;  // ... and the backbuffer >= 1.8 x the scene's aspect (side by side or stacked)
+inline bool NearSceneSize(uint32_t w, uint32_t h, uint32_t sw, uint32_t sh, uint32_t bbW, uint32_t bbH) {
+    if (!w || !h || !sw || !sh || !bbW || !bbH) return false;
+    if (w == sw && h == sh) return false;
+    auto within = [](uint32_t a, uint32_t b) {
+        const uint64_t d = a > b ? (uint64_t)(a - b) : (uint64_t)(b - a);
+        uint64_t tol = (uint64_t)b * (uint64_t)kNearPct / 100u;
+        if (tol < (uint64_t)kTolPx) tol = (uint64_t)kTolPx;
+        return d <= tol;
+    };
+    if (!within(w, sw) || !within(h, sh)) return false;
+    // bbW / bbH >= 1.8 * sw / sh  <=>  10 * bbW * sh >= 18 * bbH * sw (side by side); the same with W / H swapped (stacked)
+    const bool wide = 10ull * bbW * sh >= (uint64_t)kMultiAspectX10 * bbH * sw;
+    const bool tall = 10ull * bbH * sw >= (uint64_t)kMultiAspectX10 * bbW * sh;
+    return wide || tall;
+}
+
 }  // namespace FlatViews

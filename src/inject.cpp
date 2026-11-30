@@ -1445,6 +1445,7 @@ enum KeyAction {
     KA_CENSUS_VIEW, KA_CENSUS_MARK,                          // phase 108: shader census live tint view on / off, mark this moment
     KA_POLE_AA,                                              // phase 109d: the standalone thin-pole fix (pole_aa) on / off live
     KA_PIC_FIXES,                                            // phase 112: Picture fixes Standard <-> Off live (from Custom: Off, back)
+    KA_DLSS_EXPOSURE,                                        // phase 125: dlss_exposure 0 (NGX AutoExposure) <-> 1 (GPU exposure hint)
     KA_LOD_CUT_DOWN, KA_LOD_CUT_UP,                          // v0.10.0 phase 13: cut-out (alpha-tested) LOD bias -/+0.25
     KA_MENU, KA_MENU_UP, KA_MENU_DOWN, KA_MENU_LEFT, KA_MENU_RIGHT,   // v0.10.0 tuning menu open / close + navigation
     KA_COUNT
@@ -1504,6 +1505,7 @@ KeyBind g_keys[KA_COUNT] = {
     { "key_pole_aa",         "Ctrl+Shift+F4", 0, 0, "", false },   // phase 109d: Thin pole fix (pole_aa) on / off live
     { "key_picture_preset",  "Ctrl+Shift+F7", 0, 0, "", false },   // phase 112: Picture preset Recommended <-> Off live (compare);
                                                                      //   112c: was key_picture_fixes (still read: SetKeyBindFromIni)
+    { "key_dlss_exposure",   "Ctrl+Shift+F8", 0, 0, "", false },   // phase 125 (issue #42 test): DLSS exposure auto <-> hint (HDR units)
     { "key_lod_cutout_down", "Ctrl+Shift+F1", 0, 0, "", false },   // v0.10.0 phase 13: tex_lod_bias_cutout -0.25 (2 beeps)
     { "key_lod_cutout_up",   "Ctrl+Shift+F2", 0, 0, "", false },   // v0.10.0 phase 13: tex_lod_bias_cutout +0.25 (2 beeps)
     { "key_menu",            "Delete",    0, 0, "", false },   // v0.10.0 tuning menu open / close
@@ -1988,6 +1990,7 @@ void ToggleDlaa(uint64_t n);             // v0.10.0 (was inline): Shift+F11 DLAA
 void ToggleUpscale(uint64_t n);          // v0.10.0 (was inline): Ctrl+F4 DLSS upscale on / off
 void ToggleFwdDepth(uint64_t n);         // v0.10.0 (was inline): Ctrl+F3 forward depth for the MVs on / off
 void ToggleMvDilate(uint64_t n);         // phase 60: Alt+F10 DLSS motion-vector dilation in DLAA on / off
+void ToggleDlssExposure(uint64_t n);     // phase 125: Ctrl+Shift+F8 DLSS exposure auto <-> hint (HDR units, issue #42 test)
 void ToggleFwdConservative(uint64_t n);  // phase 60: Alt+F11 conservative raster for the forward depth on / off
 void ToggleWireWiden(uint64_t n);        // phase 61: Alt+F12 far wires drawn min-px wide on / off
 void MenuKeys(uint64_t n);               // v0.10.0 tuning menu: open / close + navigation (before the other user keys)
@@ -2261,6 +2264,7 @@ void PresentFrameWork(IDXGISwapChain* sc, uint64_t n, ID3D11DeviceContext* bctx,
             if (KeyHit(KA_CENSUS_MARK)) CensusMark(n);        // phase 108 Ctrl+Shift+F6: a census mark
             if (KeyHit(KA_POLE_AA)) TogglePoleAa(n, KeyName(KA_POLE_AA));   // phase 109d Ctrl+Shift+F4: Thin pole fix on / off
             if (KeyHit(KA_PIC_FIXES)) PicFixKey(n);           // phase 112 Ctrl+Shift+F7: Picture fixes Standard <-> Off (compare)
+            if (KeyHit(KA_DLSS_EXPOSURE)) ToggleDlssExposure(n);   // phase 125 Ctrl+Shift+F8: DLSS exposure auto <-> hint (A/B)
 #endif
             if (KeyHit(KA_SNAPSHOT)) {                         // NGX input snapshot (old F10)
                 g_snapRequest = true;
@@ -2509,7 +2513,8 @@ uint64_t         g_depthChanges = 0;
 // An alias always has exactly the scene size (a mirror / other view never qualifies: it is not adopted in the first place); one
 // not cleared / bound as the G-buffer / discarded for kSdAliasExpire game frames is released; all are dropped at a scene size
 // change and at a context reset. A single scene depth (flat, normal VR) never has an alias: everything as before.
-struct SdAlias { ID3D11Texture2D* tex; uint64_t seen; };   // tex: ref held; seen = g_frames at its last clear / bind / discard
+struct SdAlias { ID3D11Texture2D* tex; uint64_t seen;     // tex: ref held; seen = g_frames at its last clear / bind / discard
+                 UINT w = 0, h = 0; };                     // phase 121 (issue #41): its size (= the scene size, except a near-size view)
 constexpr int      kSdAliasMax    = 3;                     // + g_sceneDepth = up to 4 same-size scene depths
 constexpr uint64_t kSdAliasExpire = 120;                   // game frames without a clear / G-buffer bind / discard
 SdAlias          g_sdAlias[kSdAliasMax] = {};
@@ -2520,6 +2525,21 @@ uint64_t         g_sdAliasBindStarts = 0;        // passes started at a G-buffer
 uint64_t         g_sdAliasOtherDiscards = 0;     // discards of a scene depth that is not the newest pass's
 uint64_t         g_sdAliasOtherBinds = 0;        // non-G-buffer binds (forward / lighting) on an alias that is not current
 int              g_sdAliasLogs = 0;              // the "a second ... depth texture is in use" warning (cap)
+// phase 121 (issue #41): NEAR-SIZE SCENE DEPTHS (flat multi-screen only; FlatViews::NearSceneSize). A G-buffer view that ranks
+// below the scene depth but is near its size on a backbuffer several views wide is ANOTHER SCREEN's scene pass (the reporter's
+// right screen at 2560x1440 next to 2568x1440): it becomes an alias that keeps ITS OWN size. g_sceneW / H then always follow the
+// CURRENT scene depth (SdUse swaps the sizes too), so every check made while a pass is drawn (jitter viewport, forward bind,
+// MV area clip, game TAA, census) sees that pass's size; work that runs later for an older pass uses PassSlot::w / h; the
+// frame-end tonemap / blit rules accept every live scene size (IsSceneSize). g_sdMainW / H = the size InspectDepth adopted
+// (ranked; the near-size views are measured against it). With no near-size alias (every single-screen / VR / equal-size rig)
+// g_sceneW / H never change outside InspectDepth's adopt path: everything as before.
+UINT             g_sdMainW = 0, g_sdMainH = 0;  // the adopted (ranked) scene size
+bool             g_sdNearEver = false;          // a near-size alias was accepted in this session (the per-pass size checks are live)
+uint64_t         g_sdNearAdds = 0;              // near-size depths that became an alias (stats)
+uint64_t         g_sdNearSwitches = 0;          // SdUse switches that changed the scene SIZE
+uint64_t         g_sdNearKeys[4] = {};          // near sizes already logged (W << 32 | H)
+int              g_sdNearKeysN = 0;
+uint64_t         g_cNearSizeSkip = 0;           // blits whose pass is not of the blit source's size / near-size passes before the confirm
 #ifdef WITH_DLAA
 void DidRoDsvForget(const void* tex);            // the draw-id read-only DSV of a released scene depth goes too
 #else
@@ -2560,11 +2580,28 @@ bool SdUse(const void* r) {
     const int i = SdAliasFind(r);
     if (i < 0) return false;
     ID3D11Texture2D* t = g_sdAlias[i].tex;
+    const UINT tw = g_sdAlias[i].w, th = g_sdAlias[i].h;
     g_sdAlias[i].tex = g_sceneDepth;
+    g_sdAlias[i].w = g_sceneW; g_sdAlias[i].h = g_sceneH;   // phase 121 (issue #41): the size travels with the texture
     g_sdAlias[i].seen = g_frames.load(std::memory_order_relaxed);
     g_sceneDepth = t;
+    if (tw && th && (tw != g_sceneW || th != g_sceneH)) {   // phase 121: a near-size view (same-size aliases: no change)
+        g_sceneW = tw; g_sceneH = th;
+        ++g_sdNearSwitches;
+    }
     ++g_sdAliasSwitches;
     return true;
+}
+// phase 121 (issue #41): w x h is the size of a live scene depth -- the current one or any alias (near-size views of a multi-screen
+// rig have their own). The frame-end rules (tonemap, HDR composite, blit source) run after ALL views' passes: g_sceneW / H is
+// then the last pass's size, not necessarily the one of the view being tonemapped / blitted. Without a near-size alias = the
+// old `w == g_sceneW && h == g_sceneH` exactly.
+inline bool IsSceneSize(UINT w, UINT h) {
+    if (w == g_sceneW && h == g_sceneH) return true;
+    if (!g_sdNearEver) return false;
+    for (int i = 0; i < g_sdAliasN; ++i)
+        if (g_sdAlias[i].w == w && g_sdAlias[i].h == h) return true;
+    return false;
 }
 // a discard / other touch of an alias that does not switch: keeps it from expiring
 inline void SdAliasSeen(const void* r) {
@@ -2677,6 +2714,8 @@ struct PassSlot {
     bool     discarded = false;      // a Discard* of the scene depth was seen since this pass started
     ID3D11Texture2D* depth = nullptr;   // v0.10.3 issue #9: g_sceneDepth at StartPass = this pass's scene depth (identity, no
                                         // ref; read through PassDepth, which falls back to g_sceneDepth once it is released)
+    UINT     w = 0, h = 0;               // phase 121 (issue #41): g_sceneW / H at StartPass = this pass's scene size (a near-size view
+                                        // of a multi-screen rig has its own); work done for this pass after a newer one started uses it
     uint64_t frameN = 0;             // v0.12.0 issue #12 round 5: the Present counter at this pass's start ...
     int      framePos = -1;          //   ... and its position among the world passes of that frame (0 = first after the Present)
     const void* toneRt = nullptr;    //   the LDR RT the tonemap of this pass's forward colour wrote (identity; the blit that samples it
@@ -2780,11 +2819,19 @@ PassSlot         g_ring[kRing];
 // v0.10.3 issue #9: the scene depth pass s was drawn on -- its own while it is still the scene depth or an alias (per-eye depths:
 // the other eye's pass may have switched g_sceneDepth since), else g_sceneDepth (single depth: always the same texture).
 inline ID3D11Texture2D* PassDepth(const PassSlot& s) { return s.depth && IsSceneDepth(s.depth) ? s.depth : g_sceneDepth; }
+// phase 121 (issue #41): the scene size pass s was drawn at (StartPass); g_sceneW / H for a slot that has none (never started).
+// One scene size (single screen, VR, equal-size screens): always == g_sceneW / H.
+inline UINT PassW(const PassSlot& s) { return s.w && s.h ? s.w : g_sceneW; }
+inline UINT PassH(const PassSlot& s) { return s.w && s.h ? s.h : g_sceneH; }
 #ifdef WITH_DLAA
 // v0.9.0 per-object MVs (see the "STENCIL OBJECT IDS" block above hkDrawIndexed).
 ObjRecord        g_objRing[kRing];              // per pass slot, parallel to g_ring: the pass's world draws (object ids)
 // v0.10.0: dlaa.ini mv_objects = 0 off, 1 = the v0.9.0 stencil ids (legacy, kept for comparison), 2 = per-draw motion
-// vectors (default). g_objCfg = mode 1 only; g_didCfg = mode 2 only -- the two never run together.
+// vectors (default). g_objCfg = mode 1 only; g_didCfg = modes 2 AND 0 (phase 123) -- the two never run together.
+// phase 123 (issue #40): mv_objects = 0 = "no draw gets its own motion", not "no draw records": the G-buffer draws are still
+// recorded and paired so the camera R comes from the per-draw CONSENSUS (the pass-A medoid alone picked the own truck / trailer
+// while driving = R ~ identity = the road smeared), but nothing is replayed into a draw-id target (g_didCamOnly): pass B, the
+// mirrors and the forward ids see no ids, every pixel takes the camera R of its depth layer.
 int              g_objMode = 2;
 bool             g_objCfg = false;              // mv_objects == 1 (v0.9.0 stencil ids)
 bool             g_objOn  = false;              // per frame: the feature is live (ObjFrameUpdate)
@@ -2796,7 +2843,9 @@ DrawIdRecord     g_didFwdRing[kRing];
 // phase 49: per pass slot, the pass's ADDITIVE world forward draws (light glows / flares / light cones; forward mode, pixel-shader
 // state captured), [0] = SrcBlend ONE, [1] = SrcBlend SRC_ALPHA -- re-drawn into the glow sum at the pass end (BiasBatch)
 DrawIdRecord     g_didBiasRing[kRing][2];
-bool             g_didCfg = true;               // mv_objects == 2
+bool             g_didCfg = true;               // mv_objects == 2 or 0 (phase 123: the draw records feed the consensus camera R)
+bool             g_didCamOnly = false;          // phase 123: mv_objects == 0 -- records + consensus only, no draw-id replay / ids
+uint64_t         g_didCamOnlyDrops = 0;         // phase 123: G-buffer / mirror replays answered with the MVP copies only
 bool             g_didOn  = false;              // per frame: the feature is live (ObjFrameUpdate)
 // phase 35 SHADOWED INPUT STATE (draw_ids.h DidShadow): dlaa.ini did_shadow (startup only) / did_shadow_verify
 int              g_didShadowCfg    = 1;         // did_shadow: 1 = the IA / VS / RS Set hooks keep a shadow Record copies from
@@ -3479,7 +3528,7 @@ void StepSharpness(int dir, uint64_t n) {
     SharpPresetTouched("sharpen strength");               // phase 105b: a named preset becomes Custom
     OnLiveTuningChange();
     Log("sharpness now %.1f (sharpen keys, Present #%llu)%s", (double)s, (unsigned long long)n,
-        s > 1.0f ? (SceneDlaa::SharpType() == SceneDlaa::kSharpNis ? " -- above 1: NIS stays at 1" : " -- above 1: RCAS extrapolated")
+        s > 1.0f ? (SceneDlaa::SharpType() == SceneDlaa::kSharpNis ? " -- NIS runs at half (phase 124)" : " -- above 1: RCAS extrapolated")
                  : "");
     PlayTones(1, (DWORD)(400.0f + 800.0f * s + 0.5f), 150, 0);   // phase 104: up to 2000 Hz at 2
 }
@@ -4090,6 +4139,29 @@ void ToggleMvDilate(uint64_t n) {
         on ? " -- MVLowRes in DLAA mode: DLSS dilates the motion vectors by depth (thin wires / cables keep their history "
              "while driving); the DLAA features are recreated"
            : " -- DLAA features recreated without MVLowRes (the v0.13 behaviour: undilated motion vectors)");
+    PlayTones(1, on ? 1200 : 300, 150, 0);
+#else
+    (void)n;
+#endif
+}
+// phase 125 Ctrl+Shift+F8 (key_dlss_exposure; dlaa.ini dlss_exposure, issue #42 test switch, not saved, no menu row): 0 = the HDR
+// (IsHDR) DLAA units let NGX auto-expose (AutoExposure, the default); 1 = they are created without it and get an exposure texture
+// computed on the GPU from their own colour input every evaluate (src/dlss_exposure.h). Only the HDR units recreate (each at its next
+// evaluate, one per Present, history reset); LDR units are untouched. The current exposure (min / avg / max) is logged per unit every
+// 600 evaluates while it is on ("DLSS exposure (phase 125) eye N: ...").
+void ToggleDlssExposure(uint64_t n) {
+#ifdef WITH_DLAA
+    const bool on = !DlaaProcessor::ExposureHint();
+    DlaaProcessor::SetExposureHint(on);
+    const char* const preset = DlaaProcessor::RenderPresetName();
+    const bool presetNote = on && (!strcmp(preset, "L") || !strcmp(preset, "M"));
+    Log("DLSS exposure (phase 125): hint %s (%s, Present #%llu) -- %s%s%s%s", on ? "ON" : "OFF", KeyName(KA_DLSS_EXPOSURE),
+        (unsigned long long)n,
+        on ? "HDR units re-created without AutoExposure, exposure = 0.18 / log-average luma of each unit's own colour input (GPU, "
+             "every evaluate, smoothed); LDR units unchanged"
+           : "HDR units re-created with NGX AutoExposure (dlss_exposure 0, the old way; the default is 1); LDR units unchanged",
+        presetNote ? " -- note: model (preset) " : "", presetNote ? preset : "",
+        presetNote ? ": the DLSS guide says the exposure input is used by presets J and K only (L always auto-exposes)" : "");
     PlayTones(1, on ? 1200 : 300, 150, 0);
 #else
     (void)n;
@@ -8428,6 +8500,7 @@ void StartPass(ID3D11DeviceContext* ctx, bool allowSnapshot) {
     n.rastSeen = false; n.rastShifted = false; n.rastJx = n.rastJy = 0.0f;   // v0.12.0 issue #12 round 4
     n.discarded = false;
     n.depth = g_sceneDepth;                               // v0.10.3 issue #9 (per-eye depths: switched by the clear / bind)
+    n.w = g_sceneW; n.h = g_sceneH;                       // phase 121 (issue #41): ... and its size (SdUse switched it with the depth)
     n.pre = 0;                                            // v0.10.0 phase 4
     n.consumed = false;
 #ifdef WITH_DLAA
@@ -8756,6 +8829,17 @@ int SdAspectClass(UINT w, UINT h) {
     const double a = (double)w / (double)h, s = (double)g_bbW / (double)g_bbH;
     return std::fabs(a - s) <= 0.02 * s ? 1 : 0;
 }
+// phase 121 (issue #41): a G-buffer view of w x h is ANOTHER SCREEN's scene pass (flat_views.h NearSceneSize: near the adopted scene
+// size, on a backbuffer several views wide). Flat only (VR: the backbuffer is the mirror window; a VR launch that has not fallen
+// back to flat counts as VR), and only with flat_multiview on (0 = the v0.11 single-view behaviour, kept exactly: such a view
+// stays an ignored secondary G-buffer view).
+#ifdef WITH_DLAA
+void BiasOnSceneResize();                         // phase 121b (defined with the glow bias mask)
+#endif
+bool SdNearView(UINT w, UINT h) {
+    if (!g_flatMvCfg || g_vrMode || (g_launchVr == 1 && !g_vrFellBack) || !g_sdMainW || !g_sdMainH) return false;
+    return FlatViews::NearSceneSize(w, h, g_sdMainW, g_sdMainH, g_bbW, g_bbH);
+}
 
 // v0.10.0 phase 2: what the "secondary G-buffer view ... ignored" line says about mirror DLAA (MirOnBind)
 inline const char* MirSecondaryNote() {
@@ -8804,15 +8888,60 @@ bool InspectDepth(ID3D11Resource* res) {
         // The texture may be typeless with a D32_FLOAT_S8X24_UINT DSV on top.
         const bool fmtOk = d.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
                            d.Format == DXGI_FORMAT_R32G8X24_TYPELESS;
+        // phase 121 (issue #41): another screen's scene pass at a slightly different size (SdNearView) -> a near-size alias that
+        // keeps its own size and becomes the current scene depth (this bind is its G-buffer: the caller sees dres == g_sceneDepth
+        // and starts its pass through the issue #9 "G-buffer bind on another scene depth" path the first time; from the next
+        // frame on its own clear starts it). Checked BEFORE the ranking: a near view LARGER than the adopted scene must not be
+        // adopted (that would be a size change -- FIFO drop + history reset -- twice per frame).
+        if (fmtOk && d.Width >= 1024 && d.SampleDesc.Count == 1 && g_sceneDepth && SdNearView(d.Width, d.Height)) {
+            SdAliasExpire();
+            if (g_sdAliasN == kSdAliasMax) {               // full: the least recently used alias goes (as the same-size path)
+                int lru = 0;
+                for (int i = 1; i < g_sdAliasN; ++i) if (g_sdAlias[i].seen < g_sdAlias[lru].seen) lru = i;
+                SdAliasDrop(lru);
+            }
+            g_sdAlias[g_sdAliasN++] = SdAlias{ tex, g_frames.load(std::memory_order_relaxed), d.Width, d.Height };
+            tex = nullptr;                                 // the alias holds our ref
+            g_sdNearEver = true;
+#ifdef WITH_DLAA
+            DepthTwin::SetPoolMixedSizes(true);            // the slot pool keeps both sizes (scene_dlaa.cpp PoolKeep)
+            // phase 121b (issue #41 review): mv_slot_pool = 0 keeps one texture set per ring slot; with two scene sizes rotating
+            // through the slots every set would be re-created on most passes -> the pool is forced on for the session (once)
+            if (!g_slotPool) {
+                g_slotPool = true;
+                Log("phase 121b (issue #41): mv_slot_pool = 0 overridden -> 1 for this session: screens at two scene sizes rotate "
+                    "through the pass slots, per-slot texture sets would be re-created on most passes");
+            }
+#endif
+            ++g_sdNearAdds;
+            SdUse(res);                                    // current now (g_sceneW / H = its size)
+            g_sdStaleSince = kSdNotStale;
+            const uint64_t key = ((uint64_t)d.Width << 32) | d.Height;
+            bool seen = false;
+            for (int i = 0; i < g_sdNearKeysN; ++i) seen = seen || g_sdNearKeys[i] == key;
+            if (!seen && g_sdNearKeysN < 4) {
+                g_sdNearKeys[g_sdNearKeysN++] = key;
+                Log("phase 121 (issue #41): G-buffer view %ux%u ACCEPTED as another screen's scene pass (the scene is %ux%u, "
+                    "backbuffer %ux%u: within %d %% per side on a multi-screen backbuffer) -- it gets its own pass, jitter, depth "
+                    "snapshot, motion vectors and, once the flat multi-view layout is confirmed, its own DLAA unit at %ux%u "
+                    "(%d scene depth alias(es); flat_multiview = 0 turns this off; Present #%llu)", d.Width, d.Height, g_sdMainW,
+                    g_sdMainH, g_bbW, g_bbH, FlatViews::kNearPct, d.Width, d.Height, g_sdAliasN,
+                    (unsigned long long)g_frames.load(std::memory_order_relaxed));
+            }
+            return false;
+        }
         if (fmtOk && d.Width >= 1024 && d.SampleDesc.Count == 1) {
             bool take = !g_sceneDepth, expired = false;
             int cCls = 0, sCls = 0;
             uint64_t staleFrames = 0;
+            // phase 121 (issue #41): with near-size views the CURRENT size (g_sceneW / H) may be a near view's; a candidate is
+            // ranked against the ADOPTED size (a recreated main depth must not count as a size change). No near view: the same.
+            const UINT rkW = g_sdNearEver && g_sdMainW ? g_sdMainW : g_sceneW, rkH = g_sdNearEver && g_sdMainH ? g_sdMainH : g_sceneH;
             if (!take) {
                 cCls = SdAspectClass(d.Width, d.Height);
-                sCls = SdAspectClass(g_sceneW, g_sceneH);
+                sCls = SdAspectClass(rkW, rkH);
                 take = cCls != sCls ? cCls > sCls
-                                    : (uint64_t)d.Width * d.Height >= (uint64_t)g_sceneW * g_sceneH;
+                                    : (uint64_t)d.Width * d.Height >= (uint64_t)rkW * rkH;
                 if (!take) {
                     // Expiry: only the best-ranked candidate of the stale window may take over (a resolution drop in a
                     // car: the mirrors bind before the new, smaller scene every frame and must not win the expiry).
@@ -8829,7 +8958,7 @@ bool InspectDepth(ID3D11Resource* res) {
                 }
             }
             if (take) {
-                const UINT oldW = g_sceneW, oldH = g_sceneH;
+                const UINT oldW = rkW, oldH = rkH;              // phase 121: the adopted size (= g_sceneW / H without near views)
                 const bool had = g_sceneDepth != nullptr;
                 if (expired)
                     Log("scene depth %ux%u not bound as the G-buffer for %llu game frames while other G-buffer views were "
@@ -8846,7 +8975,7 @@ bool InspectDepth(ID3D11Resource* res) {
                         for (int i = 1; i < g_sdAliasN; ++i) if (g_sdAlias[i].seen < g_sdAlias[lru].seen) lru = i;
                         SdAliasDrop(lru);
                     }
-                    g_sdAlias[g_sdAliasN++] = SdAlias{ g_sceneDepth, g_frames.load(std::memory_order_relaxed) };
+                    g_sdAlias[g_sdAliasN++] = SdAlias{ g_sceneDepth, g_frames.load(std::memory_order_relaxed), g_sceneW, g_sceneH };
                     ++g_sdAliasAdds;
                     if (g_sdAliasLogs++ < 4)
                         LogWarn("scene depth: a second %ux%u depth texture is in use (per-eye depths / recreated after a window "
@@ -8859,6 +8988,7 @@ bool InspectDepth(ID3D11Resource* res) {
                 }
                 g_sceneDepth = tex; tex = nullptr;              // keep our ref
                 g_sceneW = d.Width; g_sceneH = d.Height;
+                g_sdMainW = d.Width; g_sdMainH = d.Height;      // phase 121: the adopted (ranked) size
                 g_sdStaleSince = kSdNotStale;
                 if (g_depthChanges++ < 16)                     // v0.10.3 issue #9: 10 -> 16 (alias switches are not changes)
                     Log("scene depth G-buffer pass: %ux%u fmt=%d (change #%llu)",
@@ -8870,6 +9000,19 @@ bool InspectDepth(ID3D11Resource* res) {
                 // g_needFirstPass: this bind starts the new pass (the new depth's clear ran before it was known).
                 if (had && (oldW != d.Width || oldH != d.Height)) {
                     resized = true;
+                    // phase 121b (issue #41 review): near-size mode ends here (SdAliasClear above dropped the near aliases); the next
+                    // near accept switches it on again. The slot pool leaves mixed mode (entries of the old sizes are dropped at the
+                    // next lookups), the bias spare glow sum and the forward-colour SRV cache go.
+                    if (g_sdNearEver) {
+                        g_sdNearEver = false;
+                        g_sdNearKeysN = 0;                     // a near view at the new size is logged again
+#ifdef WITH_DLAA
+                        DepthTwin::SetPoolMixedSizes(false);
+                        BiasOnSceneResize();
+#endif
+                        Log("phase 121b (issue #41): scene size change %ux%u -> %ux%u -- the near-size views are dropped (accepted again "
+                            "at the new size when they bind)", oldW, oldH, d.Width, d.Height);
+                    }
                     const uint64_t dropped = g_passSeq - g_fifoHead;
                     while (g_fifoHead < g_passSeq) g_ring[SlotOf(g_fifoHead++)].consumed = true;
                     g_depthDirty = false;
@@ -13191,7 +13334,9 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT n,
                 StartPass(ctx, true);
                 SpanBeginPending(ctx);
             } else {
-                g_ring[SlotOf(g_passSeq - 1)].depth = g_sceneDepth;
+                PassSlot& nw = g_ring[SlotOf(g_passSeq - 1)];
+                nw.depth = g_sceneDepth;
+                nw.w = g_sceneW; nw.h = g_sceneH;         // phase 121 (issue #41): a near-size view moves the size too
             }
         }
         g_depthDirty = true;                          // scene depth now holds G-buffer content
@@ -15673,6 +15818,8 @@ const char* PreIneligible() {
     // v0.12.0 issue #12: the pre-tonemap run happens before the pass's blit, i.e. before its VIEW is known, on unit 0 -- with several
     // views (or while a layout is being confirmed) the blit path runs each view's own unit
     if (FlatMvSeen()) return "flat multi-view (several screens: the blit path, one DLAA unit per view)";
+    // phase 121 (issue #41): screens at different scene sizes -- unit 0 must never see the near-size pass (a rebuild per pass)
+    if (g_sdNearEver && g_flatMvCfg) return "screens at different scene sizes (phase 121: the blit path, one DLAA unit per view)";
     if (g_hdrOut) return "HDR output (the game's RGBA16F output path: blit path)";
     if (strcmp(g_upTag, "off") != 0) return "DLSS upscaling (render < output: the blit path upscales)";
     if (!g_dlaaOn.load(std::memory_order_relaxed)) return "DLAA off";
@@ -15744,7 +15891,7 @@ void PreTonemapPoint(ID3D11DeviceContext1* ctx, PassSlot& slot, bool atLeave) {
                              : "no main forward pass (1 RTV RGBA16F scene colour + scene depth) in this pass";
     } else {
         F->GetDesc(&td);
-        if (td.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || td.Width != g_sceneW || td.Height != g_sceneH ||
+        if (td.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || td.Width != PassW(slot) || td.Height != PassH(slot) ||   // phase 121
             td.MipLevels != 1 || td.ArraySize != 1 || td.SampleDesc.Count != 1)
             whyNot = "the forward colour is not one RGBA16F scene-size texture (1 mip, 1 sample)";
     }
@@ -15942,7 +16089,7 @@ void TogglePreTonemap(uint64_t n) {
 void RequestMvDump(uint64_t n) {
     char why[64];
     snprintf(why, sizeof(why), "%s, Present #%llu", KeyName(KA_MV_DUMP), (unsigned long long)n);
-    if (!g_didCfg || !g_didOn) {
+    if (!g_didCfg || !g_didOn || g_didCamOnly) {         // phase 123: mv_objects 0 has no draw ids to dump
         LogDbg("MV draw-ids dump (%s): not available -- the per-draw motion vectors are off (mv_objects != 2 / Alt+F5)", why);
         PlayTones(1, 200, 300, 0);
         return;
@@ -16384,6 +16531,10 @@ bool RaaSwitching();                                     // (phase 86 r_aa state
 void TaaOnResolve(ID3D11DeviceContext* ctx) {
     ID3D11RenderTargetView* rtv[2] = {};
     ctx->OMGetRenderTargets(2, rtv, nullptr);
+    // phase 121b (issue #41 review): the resolve belongs to TaaNewest()'s pass -- its shape and its jitter (px) are of THAT pass's size
+    // (a near-size view's pass may have started since; one scene size: == g_sceneW / H as before)
+    const PassSlot* const tp = TaaNewest();
+    const UINT tw = tp ? PassW(*tp) : g_sceneW, th = tp ? PassH(*tp) : g_sceneH;
     bool shape = rtv[0] && rtv[1];
     for (int i = 0; i < 2 && shape; ++i) {
         Microsoft::WRL::ComPtr<ID3D11Resource> r;
@@ -16392,7 +16543,7 @@ void TaaOnResolve(ID3D11DeviceContext* ctx) {
         D3D11_TEXTURE2D_DESC d{};
         if (r && SUCCEEDED(r.As(&t)) && t) t->GetDesc(&d);
         shape = t && d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && d.SampleDesc.Count == 1 &&
-                (i == 1 || (d.Width == g_sceneW && d.Height == g_sceneH));
+                (i == 1 || (d.Width == tw && d.Height == th));   // phase 121b
     }
     for (auto* v : rtv) if (v) v->Release();
     if (!shape) { ++g_taaShapeMiss; return; }
@@ -16449,7 +16600,7 @@ void TaaOnResolve(ID3D11DeviceContext* ctx) {
                 "now cover %d cluster(s), %u KB per upload (recent offsets + %u KB each side, circular)", off, g_taaCb.Clusters(),
                 g_taaCb.Span() / 1024u, GameTaa::CbShadow::kPad / 1024u);
         float sx = 0.0f, sy = 0.0f;
-        if (got && GameTaa::ParseJitter(f, 64, g_sceneW, g_sceneH, &sx, &sy)) {
+        if (got && GameTaa::ParseJitter(f, 64, PassW(*s), PassH(*s), &sx, &sy)   /* phase 121b */) {
             ok = true;
             if (g_taaFrameJitAt == now && g_taaFrameJitSlot != s->s) {   // phase 85: a VR pair -- do the two eyes share the jitter?
                 if (fabsf(g_taaFrameJx - sx) < 1e-4f && fabsf(g_taaFrameJy - sy) < 1e-4f) ++g_taaJitPairSame;
@@ -16902,7 +17053,8 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
             }
             if (isBackbuffer) rtOk = true;                       // flat: exactly as before
             else rtOk = IsRgbaBgraFamily(bd.Format) && bd.SampleDesc.Count == 1 &&
-                        bd.Width >= g_sceneW && bd.Height >= g_sceneH;
+                        ((bd.Width >= g_sceneW && bd.Height >= g_sceneH) ||
+                         IsSceneSize(bd.Width, bd.Height));   // phase 121 (issue #41): a near-size view's tonemap RT (smaller than the last pass's)
         }
     }
     rres->Release();
@@ -16911,11 +17063,13 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
     // rule is looked at; every other draw takes exactly the v0.7.x path (rtOk), and an HDR candidate that is not matched
     // by the HDR rule falls through to it as well.
     const bool hdrCand = g_hdrOut && g_sceneW && bd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && bd.SampleDesc.Count == 1 &&
-                         ((bd.Width == g_sceneW && bd.Height == g_sceneH) || (bd.Width == g_bbW && bd.Height == g_bbH));
+                         (IsSceneSize(bd.Width, bd.Height) || (bd.Width == g_bbW && bd.Height == g_bbH));   // phase 121: any view's size
     if (!rtOk && !hdrCand) return;
     // v0.7.1: a scene-sized RT is no longer rejected here (VR at r_scale 1 x 1: eye RT == scene size, so the
     // eye blit never matched and VR got no DLAA). It is told apart from other scene-sized passes below.
-    const bool rtSceneSized = !isBackbuffer && bd.Width == g_sceneW && bd.Height == g_sceneH;
+    // phase 121 (issue #41): "scene-sized" = the size of ANY live scene depth (IsSceneSize): the frame-end tonemaps of a multi-screen
+    // rig with near-size views run after all passes, g_sceneW / H is then the last pass's size.
+    const bool rtSceneSized = !isBackbuffer && IsSceneSize(bd.Width, bd.Height);
 
     // 2. PS SRV slot 0 must be an R8G8B8A8-family Texture2D at scene dims.
     ID3D11ShaderResourceView* srv = nullptr;
@@ -16933,7 +17087,7 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
     //  (b) RT0 backbuffer-sized RGBA16F that is not the composite, reading the composite's RT = the HDR blit ([5028]).
     bool hdrBlit = false;
     if (hdrCand) {
-        if (g_fwdColorTex && srcPtr == g_fwdColorTex && rtPtr != srcPtr && bd.Width == g_sceneW && bd.Height == g_sceneH) {
+        if (g_fwdColorTex && srcPtr == g_fwdColorTex && rtPtr != srcPtr && IsSceneSize(bd.Width, bd.Height)) {   // phase 121
             if (!g_hdrCompLogged) {
                 g_hdrCompLogged = true;
                 Log("HDR scene composite recognised: Draw (%u verts) RT0 %p %ux%u fmt=%d reads the forward scene colour %p "
@@ -16960,7 +17114,7 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
         // v0.8.0: the composite is scene-sized RGBA16F by construction (rule (a)); checked on the texture itself anyway.
         // The HDR output target is the flat screen path: treated exactly like a backbuffer blit from here on (eye 0,
         // flat mode, VR launch -> mirror / flat fallback counting). VR + HDR is not a game mode.
-        if (d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || d.Width != g_sceneW || d.Height != g_sceneH ||
+        if (d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || !IsSceneSize(d.Width, d.Height) ||   // phase 121: any view's size
             d.SampleDesc.Count != 1) {
             tex->Release();
             return;
@@ -16970,7 +17124,9 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
         // v0.7.1: scene-sized RT. The tonemap draw (RGBA16F scene -> RGBA8 scene-size RT, right before the blit) names
         // the scene colour texture; a scene-sized blit must read exactly that texture and write a different one.
         if (rtSceneSized) {
-            if (d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && d.Width == g_sceneW && d.Height == g_sceneH) {
+            // phase 121 (issue #41): the source of any view's size, written 1:1 (one size: the old "both == the scene size")
+            if (d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && IsSceneSize(d.Width, d.Height) && d.Width == bd.Width &&
+                d.Height == bd.Height) {
                 g_tonemapTex = rtPtr;
 #ifdef WITH_DLAA
                 if (g_flatMvCfg) FvNoteTonemap(srcPtr, rtPtr);   // v0.12.0 issue #12 round 5: which pass this LDR RT now shows
@@ -16984,7 +17140,7 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
         const bool fmtOk = d.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
                            d.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
                            d.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS;
-        if (!fmtOk || d.Width != g_sceneW || d.Height != g_sceneH || d.SampleDesc.Count != 1) {
+        if (!fmtOk || !IsSceneSize(d.Width, d.Height) || d.SampleDesc.Count != 1) {   // phase 121: any view's size
             tex->Release();
             return;
         }
@@ -17229,7 +17385,7 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
             }
         }
         LogDbg("FIFO stats @blit %llu: passes=%llu blits=%llu depth snapshot used=%llu live used=%llu fifo underflow=%llu "
-            "fifo overflow=%llu mirror ignored=%llu secondary gbuf ignored=%llu mirror views handled=%llu not handled=%llu | snapshots: at discard=%llu at forward leave=%llu at clear=%llu live used=%llu discarded-without-snapshot=%llu (scene depth discards seen=%llu) | scene depth aliases=%d (added %llu, switches %llu, bind starts %llu, other-depth discards %llu / binds %llu) | eye map: %s entries=%d rt-parity-mismatch=%llu verdicts=%llu no-vote=%llu corrections=%llu rb-skipped-full=%llu rb-failed=%llu rb-throttled=%llu | R |x|>0.25: %s | dlaa frames %s | "
+            "fifo overflow=%llu mirror ignored=%llu secondary gbuf ignored=%llu mirror views handled=%llu not handled=%llu | snapshots: at discard=%llu at forward leave=%llu at clear=%llu live used=%llu discarded-without-snapshot=%llu (scene depth discards seen=%llu) | scene depth aliases=%d (added %llu, switches %llu, bind starts %llu, other-depth discards %llu / binds %llu; phase 121 near-size views added %llu, size switches %llu, blits left alone %llu) | eye map: %s entries=%d rt-parity-mismatch=%llu verdicts=%llu no-vote=%llu corrections=%llu rb-skipped-full=%llu rb-failed=%llu rb-throttled=%llu | R |x|>0.25: %s | dlaa frames %s | "
             "cpu: blit %.3f ms/blit, mv-collect %.3f ms/pass (%.0f records/pass), obj-ids %.3f ms/pass | rate: blits/s=%.1f fps=%.1f (%s) [profile=%s preset=%s sharp=%.1f r=%.1f area=%d up=%s%s] | Present #%llu",
             (unsigned long long)g_blitCount, (unsigned long long)g_passSeq, (unsigned long long)g_blitCount,
             (unsigned long long)g_cSnapUsed, (unsigned long long)g_cLiveUsed, (unsigned long long)g_cUnderflow,
@@ -17241,6 +17397,7 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
             g_sdAliasN, (unsigned long long)g_sdAliasAdds, (unsigned long long)g_sdAliasSwitches,   // v0.10.3 issue #9
             (unsigned long long)g_sdAliasBindStarts, (unsigned long long)g_sdAliasOtherDiscards,
             (unsigned long long)g_sdAliasOtherBinds,
+            (unsigned long long)g_sdNearAdds, (unsigned long long)g_sdNearSwitches, (unsigned long long)g_cNearSizeSkip,   // phase 121
             g_vrMode ? "RT map" : "flat", g_eyeMapN, (unsigned long long)g_cRtParityMismatch,
             (unsigned long long)g_cVerdicts, (unsigned long long)g_cVerdictNoVote, (unsigned long long)g_cEyeCorrections,
             (unsigned long long)g_cRbSkipFull, (unsigned long long)g_cRbFailed, (unsigned long long)g_cRbThrottled,
@@ -17303,7 +17460,11 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
             char didTag[10240];                               // v0.10.0 phase 3: was 2048 (+ camR / forward fields); phase 14: 6144;
                                                               // phase 22: 8192 (+ the MVP layout field); phase 35: 10240 (shadow)
             DidStatsTag(didTag, sizeof(didTag), wPasses);
-            LogDbg("MV draw-ids @blit %llu%s", (unsigned long long)g_blitCount, didTag);
+            char camOnlyTag[128] = "";                                      // phase 123
+            if (g_didCamOnly)
+                snprintf(camOnlyTag, sizeof(camOnlyTag), " [mv_objects 0, phase 123: consensus camera R only, no draw-id replay; "
+                         "%llu replays dropped in total]", (unsigned long long)g_didCamOnlyDrops);
+            LogDbg("MV draw-ids @blit %llu%s%s", (unsigned long long)g_blitCount, camOnlyTag, didTag);
         }
         MirStatsLog(g_blitCount);                                          // v0.10.0 phase 2 mirror units (same window)
         PerfStatsLog(g_blitCount);                                         // v0.10.0 phase 8 (same window)
@@ -17421,6 +17582,36 @@ void HandlePossibleBlit(ID3D11DeviceContext* ctx, UINT vertexCount) {
 #endif
         tex->Release();
         return;
+    }
+    // phase 121 (issue #41): near-size views (a multi-screen rig whose screens render at slightly different scene sizes). Two cases
+    // leave the blit's DLAA alone (pass consumed, as an unknown view above):
+    //  (a) the pass it took was drawn at another size than the picture it blits (a pairing slip: its depth / MVs cannot go with
+    //      this colour -- SceneDlaa would copy a depth of the wrong size);
+    //  (b) the flat multi-view layout is not confirmed yet: every blit runs as view 0, and a near-size picture would rebuild view
+    //      0's DLAA unit (one NGX feature create, ~30 ms) twice per frame for the ~30 Presents of the confirm. The near-size screen
+    //      gets its own unit at its own size once the layout is confirmed (then each view's unit only ever sees its own size).
+    // Without a near-size view (every single-screen, VR and equal-size rig) this never runs.
+    if (isBackbuffer && g_sdNearEver && slot.w && slot.h) {
+        bool sizeOff = slot.w != d.Width || slot.h != d.Height;
+#ifdef WITH_DLAA
+        // phase 121b (issue #41 review): the pass's depth alias may have been dropped (LRU / expiry) before its snapshot -- PassDepth
+        // then fell back to the scene depth of the OTHER size and the snapshot has that size. Its depth cannot go with this picture.
+        if (slot.snap && slot.twin.w && slot.twin.h && (slot.twin.w != d.Width || slot.twin.h != d.Height)) sizeOff = true;
+#endif
+        const bool early = g_fv.Views() < 2 && (d.Width != g_sdMainW || d.Height != g_sdMainH);
+        if (sizeOff || early) {
+            static int s_nearSkipLogs = 0;
+            ++g_cNearSizeSkip;
+            if (sizeOff && s_nearSkipLogs++ < 5)
+                LogWarn("phase 121 (issue #41): blit #%llu shows a %ux%u picture but its pass s=%llu was drawn at %ux%u -- pass consumed, "
+                    "DLAA left alone for it (Present #%llu)", (unsigned long long)g_blitCount, d.Width, d.Height,
+                    (unsigned long long)slot.s, slot.w, slot.h, (unsigned long long)frame);
+#ifdef WITH_DLAA
+            if (g_slotPool) slot.twin.ReleaseToPool();
+#endif
+            tex->Release();
+            return;
+        }
     }
     if (isBackbuffer && g_fv.Views() >= 2) {
         // round 5: the jitter phase is per frame from the pass's frame position (StartPass); the old blit-order offset learning was
@@ -20398,9 +20589,11 @@ void ObjFrameUpdate(uint64_t n) {
     if (didOn != g_didOn) {
         g_didOn = didOn;
         if (g_didOnLogs++ < 20)
-            Log("MV draw-ids: %s (Present #%llu)", didOn ? "ACTIVE -- every world G-buffer draw is recorded, replayed into a "
-                "draw-id target (depth EQUAL) and gets its own motion vector when it moves" :
-                "inactive (DLAA / MV off, passive or jitter-only)", (unsigned long long)n);
+            Log("MV draw-ids: %s (Present #%llu)", !didOn ? "inactive (DLAA / MV off, passive or jitter-only)"
+                : (g_didCamOnly ? "ACTIVE, camera only (mv_objects 0, phase 123) -- every world G-buffer draw is recorded and "
+                                  "paired for the consensus camera motion; no draw-id replay, no draw gets its own motion"
+                                : "ACTIVE -- every world G-buffer draw is recorded, replayed into a draw-id target (depth EQUAL) "
+                                  "and gets its own motion vector when it moves"), (unsigned long long)n);
     }
 }
 
@@ -21219,6 +21412,16 @@ void DidReplay(ID3D11DeviceContext* ctx, uint64_t pass, bool restoreTargets, int
         g_ctx1Owner = ctx;
     }
     if (!g_ctx1) return;
+    if (g_didCamOnly) {                                   // phase 123 (mv_objects 0): the MVP copies only, no id replay
+        t_inDlaa = true;
+        rec.Flush(g_ctx1);                                // the pairing's MVP mirror (queued before any discard of the ring)
+        rec.DropIds();                                    // the captured input state is released, the cursor moved
+        t_inDlaa = false;
+        ps.twin.idValid = false;
+        ++g_didCamOnlyDrops;
+        (void)restoreTargets; (void)why;
+        return;
+    }
     const int64_t t0 = MeasureOn() ? Qpc() : 0;           // phase 45: the clock only while measuring (g_measure)
     ID3D11Device* dev = nullptr;
     ctx->GetDevice(&dev);
@@ -21384,7 +21587,7 @@ void FwdBatch(ID3D11DeviceContext* ctx, uint64_t pass, bool restoreTargets, int 
         if (why == 1) ++g_fwdBatchForced;
         const bool first = !t.fwdValid;
         const bool ok = g_fwdDss && g_fwdBs && g_fwdDev && rec.CapturePs() &&
-                        (t.fwdValid || t.EnsureFwd(g_fwdDev, g_sceneW, g_sceneH, ps.fwdShift)) && t.fwdDsv && t.fwdDummyRtv;
+                        (t.fwdValid || t.EnsureFwd(g_fwdDev, PassW(ps), PassH(ps), ps.fwdShift)) && t.fwdDsv && t.fwdDummyRtv;   // phase 121: ITS size (why 2 runs after the next pass started)
         if (!ok) {
             ++g_fwdBatchFail;
             t_inDlaa = true;
@@ -21408,7 +21611,7 @@ void FwdBatch(ID3D11DeviceContext* ctx, uint64_t pass, bool restoreTargets, int 
                 t.fwdValid = true;
                 t.fwdDraws = 0;
                 // the occlusion init needs THIS pass's snapshot (taken right before at the discard / leave / next clear)
-                if (g_fwdCullCfg && ps.snap && t.valid && t.srv && t.w == g_sceneW && t.h == g_sceneH)
+                if (g_fwdCullCfg && ps.snap && t.valid && t.srv && t.w == PassW(ps) && t.h == PassH(ps))   // phase 121
                     inited = DrawIdRecord::InitFwdDepth(g_ctx1, t.fwdDsv.Get(), t.fwdW, t.fwdH, t.srv.Get(), t.fwdShift,
                                                         ps.clip ? &ps.clipRect : nullptr);
                 if (inited) ++g_fwdBatchInit;
@@ -21453,7 +21656,7 @@ void FwdBatch(ID3D11DeviceContext* ctx, uint64_t pass, bool restoreTargets, int 
         }
     }
     // the forward ids of the same draws (ids on) -- or their release (ids off)
-    if (g_didOn) DidFwdReplay(ctx, pass, restoreTargets, why);
+    if (g_didOn && !g_didCamOnly) DidFwdReplay(ctx, pass, restoreTargets, why);   // phase 123: no forward ids in mv_objects 0
     else if (rec.PendingReplay() > 0) { t_inDlaa = true; rec.DropIds(); t_inDlaa = false; }
     if (t0) g_fwdBatchTicks += (uint64_t)(Qpc() - t0);
 }
@@ -21520,7 +21723,14 @@ ID3D11Texture2D*          g_biasGlow = nullptr;      // the shared glow sum: R11
 ID3D11RenderTargetView*   g_biasGlowRtv = nullptr;
 ID3D11ShaderResourceView* g_biasGlowSrv = nullptr;
 uint32_t                  g_biasGlowW = 0, g_biasGlowH = 0;
-bool                      g_biasFailed = false;      // a state / the glow sum could not be created: off for the session (one line)
+// phase 121 (issue #41): near-size views (a multi-screen rig with screens at two scene sizes) alternate the pass size every frame;
+// the glow sum of the OTHER size is kept here as a spare and swapped in (before: released + re-created at every size change =
+// one CreateTexture2D per pass). Only filled while a near-size view exists (g_sdNearEver).
+ID3D11Texture2D*          g_biasGlowAlt = nullptr;
+ID3D11RenderTargetView*   g_biasGlowAltRtv = nullptr;
+ID3D11ShaderResourceView* g_biasGlowAltSrv = nullptr;
+uint32_t                  g_biasGlowAltW = 0, g_biasGlowAltH = 0;
+bool                      g_biasFailed = false;     // a state / the glow sum could not be created: off for the session (one line)
 int                       g_biasClearView = -1;      // D3D11_FEATURE_D3D11_OPTIONS.ClearView (once): clear only the clip
 FwdMemo                   g_biasBsMemo[kFwdMemo];    // blend state -> glow kind (g_biasBsKind; ref held on the key)
 int8_t                    g_biasBsKind[kFwdMemo] = {};
@@ -21552,12 +21762,26 @@ void BiasFlush() {
     if (g_biasGlowRtv) { g_biasGlowRtv->Release(); g_biasGlowRtv = nullptr; }
     if (g_biasGlow) { g_biasGlow->Release(); g_biasGlow = nullptr; }
     g_biasGlowW = g_biasGlowH = 0;
+    if (g_biasGlowAltSrv) { g_biasGlowAltSrv->Release(); g_biasGlowAltSrv = nullptr; }   // phase 121: the spare size
+    if (g_biasGlowAltRtv) { g_biasGlowAltRtv->Release(); g_biasGlowAltRtv = nullptr; }
+    if (g_biasGlowAlt) { g_biasGlowAlt->Release(); g_biasGlowAlt = nullptr; }
+    g_biasGlowAltW = g_biasGlowAltH = 0;
     if (g_biasDss) { g_biasDss->Release(); g_biasDss = nullptr; }
     for (ID3D11BlendState*& b : g_biasBs) if (b) { b->Release(); b = nullptr; }
     if (g_biasDev) { g_biasDev->Release(); g_biasDev = nullptr; }
     for (BiasColSrv& c : g_biasCol) c = BiasColSrv();
     g_biasColNext = 0;
     g_biasClearView = -1;
+}
+// phase 121b (issue #41 review): a REAL scene size change (InspectDepth's resize path) while near-size views were live: the spare
+// glow sum and the forward-colour SRV cache (refs on the old size's forward colours) go -- BiasEnsure's near branch keeps both.
+void BiasOnSceneResize() {
+    if (g_biasGlowAltSrv) { g_biasGlowAltSrv->Release(); g_biasGlowAltSrv = nullptr; }
+    if (g_biasGlowAltRtv) { g_biasGlowAltRtv->Release(); g_biasGlowAltRtv = nullptr; }
+    if (g_biasGlowAlt) { g_biasGlowAlt->Release(); g_biasGlowAlt = nullptr; }
+    g_biasGlowAltW = g_biasGlowAltH = 0;
+    for (BiasColSrv& c : g_biasCol) c = BiasColSrv();
+    g_biasColNext = 0;
 }
 // device / context change: everything of the old device, the glow records and the kept forward colours
 void BiasOnContextReset() {
@@ -21594,7 +21818,8 @@ bool BiasDssQualifies(ID3D11DepthStencilState* s) {
 }
 
 // Our states (once per device) + the glow sum at the scene size. false = not now (failed: g_biasFailed, logged once).
-bool BiasEnsure(ID3D11DeviceContext* ctx) {
+// phase 121 (issue #41): sw x sh = the PASS's scene size (PassW / PassH; the batch may run after the next pass started).
+bool BiasEnsure(ID3D11DeviceContext* ctx, UINT sw, UINT sh) {
     if (!g_biasDev) ctx->GetDevice(&g_biasDev);
     if (!g_biasDev) return false;
     HRESULT hr = S_OK;
@@ -21628,15 +21853,33 @@ bool BiasEnsure(ID3D11DeviceContext* ctx) {
         LogErr("DLSS bias mask: OFF for this session -- state creation failed hr=0x%lx", (unsigned long)hr);
         return false;
     }
-    if (g_biasGlow && g_biasGlowW == g_sceneW && g_biasGlowH == g_sceneH) return true;
-    if (g_biasGlowSrv) { g_biasGlowSrv->Release(); g_biasGlowSrv = nullptr; }
-    if (g_biasGlowRtv) { g_biasGlowRtv->Release(); g_biasGlowRtv = nullptr; }
-    if (g_biasGlow) { g_biasGlow->Release(); g_biasGlow = nullptr; }
-    g_biasGlowW = g_biasGlowH = 0;
-    for (BiasColSrv& c : g_biasCol) c = BiasColSrv();     // v0.13.0 pre-release fix: the refs on the old scene size's forward colours go
-    g_biasColNext = 0;                                    //   too (a render-scale change kept up to 4 old eye textures alive)
+    if (g_biasGlow && g_biasGlowW == sw && g_biasGlowH == sh) return true;
+    if (g_sdNearEver) {
+        // phase 121 (issue #41): two live scene sizes -- swap in the spare when it has this size; else the current one becomes
+        // the spare (the older spare goes) and a new one is made below. The forward-colour SRV cache stays: every view's forward
+        // colour is live (it is not a render-scale change).
+        if (g_biasGlowAlt && g_biasGlowAltW == sw && g_biasGlowAltH == sh) {
+            std::swap(g_biasGlow, g_biasGlowAlt); std::swap(g_biasGlowRtv, g_biasGlowAltRtv); std::swap(g_biasGlowSrv, g_biasGlowAltSrv);
+            std::swap(g_biasGlowW, g_biasGlowAltW); std::swap(g_biasGlowH, g_biasGlowAltH);
+            return true;
+        }
+        if (g_biasGlowAltSrv) g_biasGlowAltSrv->Release();
+        if (g_biasGlowAltRtv) g_biasGlowAltRtv->Release();
+        if (g_biasGlowAlt) g_biasGlowAlt->Release();
+        g_biasGlowAlt = g_biasGlow; g_biasGlowAltRtv = g_biasGlowRtv; g_biasGlowAltSrv = g_biasGlowSrv;
+        g_biasGlowAltW = g_biasGlowW; g_biasGlowAltH = g_biasGlowH;
+        g_biasGlow = nullptr; g_biasGlowRtv = nullptr; g_biasGlowSrv = nullptr;
+        g_biasGlowW = g_biasGlowH = 0;
+    } else {
+        if (g_biasGlowSrv) { g_biasGlowSrv->Release(); g_biasGlowSrv = nullptr; }
+        if (g_biasGlowRtv) { g_biasGlowRtv->Release(); g_biasGlowRtv = nullptr; }
+        if (g_biasGlow) { g_biasGlow->Release(); g_biasGlow = nullptr; }
+        g_biasGlowW = g_biasGlowH = 0;
+        for (BiasColSrv& c : g_biasCol) c = BiasColSrv();     // v0.13.0 pre-release fix: the refs on the old scene size's forward colours go
+        g_biasColNext = 0;                                    //   too (a render-scale change kept up to 4 old eye textures alive)
+    }
     D3D11_TEXTURE2D_DESC td{};
-    td.Width = g_sceneW; td.Height = g_sceneH;
+    td.Width = sw; td.Height = sh;
     td.MipLevels = 1; td.ArraySize = 1;
     td.Format = DXGI_FORMAT_R11G11B10_FLOAT;
     td.SampleDesc.Count = 1;
@@ -21650,10 +21893,10 @@ bool BiasEnsure(ID3D11DeviceContext* ctx) {
         if (g_biasGlow) { g_biasGlow->Release(); g_biasGlow = nullptr; }
         g_biasFailed = true;
         LogErr("DLSS bias mask: OFF for this session -- glow sum create hr=0x%lx (%ux%u R11G11B10_FLOAT)", (unsigned long)hr,
-            g_sceneW, g_sceneH);
+            sw, sh);
         return false;
     }
-    g_biasGlowW = g_sceneW; g_biasGlowH = g_sceneH;
+    g_biasGlowW = sw; g_biasGlowH = sh;
     if (g_biasClearView < 0) {
         D3D11_FEATURE_DATA_D3D11_OPTIONS o{};
         g_biasClearView = SUCCEEDED(g_biasDev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o, sizeof(o))) && o.ClearView ? 1 : 0;
@@ -21743,9 +21986,10 @@ void BiasBatch(ID3D11DeviceContext* ctx, uint64_t pass, int why) {
     // BiasEnsure FIRST: at the very first batch and on a scene-size change it (re)creates the glow sum and DROPS the forward-colour
     // SRV cache (g_biasCol), so the SRV must be looked up after it. (v0.13.0 pre-release: the other order handed BiasShare the SRV
     // that BiasEnsure had just released = an access violation in the NVIDIA driver at the first pass with glows, ATS VR 18:06.)
-    const bool ens = g_biasCfg > 0 && !g_biasFailed && g_sceneW && g_sceneH && BiasEnsure(ctx);
+    const UINT bw = PassW(ps), bh = PassH(ps);           // phase 121 (issue #41): the PASS's size (why 2: the next pass may differ)
+    const bool ens = g_biasCfg > 0 && !g_biasFailed && bw && bh && BiasEnsure(ctx, bw, bh);
     ID3D11ShaderResourceView* const colSrv = ens ? BiasColourSrv(dev, ps.biasF.Get()) : nullptr;
-    const bool ok = ens && ro && colSrv && t.EnsureBias(dev, g_sceneW, g_sceneH);
+    const bool ok = ens && ro && colSrv && t.EnsureBias(dev, bw, bh);
     if (dev) dev->Release();
     t_inDlaa = true;                                      // our own calls: every hook passes straight through
     if (!ok) {                                            // nothing drawn: the draws are released, the pass gets no mask
@@ -21772,7 +22016,7 @@ void BiasBatch(ID3D11DeviceContext* ctx, uint64_t pass, int why) {
         recs[k].DropIds();                                // no ids for glows: the refs go
         replayed[k] = rr.replayed;
     }
-    const bool shared = DrawIdRecord::BiasShare(g_ctx1, t.biasRtv.Get(), g_sceneW, g_sceneH, g_biasGlowSrv, colSrv, clip);
+    const bool shared = DrawIdRecord::BiasShare(g_ctx1, t.biasRtv.Get(), bw, bh, g_biasGlowSrv, colSrv, clip);
     GpuPerf::End(ctx, pq);
     t_inDlaa = false;
     if (shared) { t.biasValid = true; ++g_biasShares; }
@@ -22276,6 +22520,7 @@ void DidStatsTag(char* buf, size_t cap, uint64_t passes) {
                      (unsigned long long)clr[DrawIdMv::kStatClrHistory], (unsigned long long)clr[DrawIdMv::kStatClrCamR],
                      (unsigned long long)clr[DrawIdMv::kStatClrRecord], (unsigned long long)clr[DrawIdMv::kStatClrFifo],
                      (unsigned long long)clr[DrawIdMv::kStatClrConfig]);
+        u.FormatNearMovers(buf, cap);                    // phase 119 (issue #40): which near-origin draws were movers
     }
     // phase 35: the shadowed input state (did_shadow); "verify" = did_shadow_verify compared records, every mismatch a field list
     {
@@ -23135,6 +23380,17 @@ void MirReplay(ID3D11DeviceContext* ctx, MirUnit& m, bool restoreTargets, int wh
         g_ctx1Owner = ctx;
     }
     if (!g_ctx1) return;
+    if (g_didCamOnly) {                                   // phase 123 (mv_objects 0): as DidReplay -- MVP copies, no ids
+        t_inDlaa = true;
+        m.rec.Flush(g_ctx1);
+        m.rec.DropIds();
+        t_inDlaa = false;
+        m.ps.twin.idValid = false;
+        if (why == 1) ++m.sForced;
+        ++g_didCamOnlyDrops;
+        (void)restoreTargets;
+        return;
+    }
     ID3D11Device* dev = nullptr;
     ctx->GetDevice(&dev);
     ID3D11DepthStencilView* ro = dev ? MirRoDsv(dev, m) : nullptr;
@@ -23346,7 +23602,8 @@ void MirFlush(ID3D11DeviceContext* ctx, MirUnit& m) {
                 20 + u, m.w, m.h,
                 !m.dl.IsHdr() ? "LDR" : (SceneDlaa::HdrLinear() ? "HDR (RGBA16F, IsHDR=1)" : "HDR (RGBA16F, IsHDR=0: dlss_hdr=0)"),
                 SceneDlaa::DlssPresetName(), (double)njx, (double)njy, (int)reset,
-                !g_didCfg ? "off" : (MirIdsOff() ? "off (camera motion: mirror_mv camera / mode 4)" : "on"),   // v0.10.2
+                !g_didCfg ? "off" : (MirIdsOff() ? "off (camera motion: mirror_mv camera / mode 4)"   // v0.10.2
+                                     : (g_didCamOnly ? "off (mv_objects 0: consensus camera motion only)" : "on")),
                 (unsigned long long)fr, t0 && g_qpcFreq > 0 ? (double)(Qpc() - t0) * 1000.0 / (double)g_qpcFreq : 0.0,
                 fromCache ? ", pre-built: textures + NGX feature made at boot from the size cache, this Run only its first "
                             "evaluate" : "");
@@ -23359,7 +23616,8 @@ void MirFlush(ID3D11DeviceContext* ctx, MirUnit& m) {
                 "down-samples it (Present #%llu)",
                 !g_didCfg ? "camera motion vectors (mv_objects != 2)"
                 : (MirIdsOff() ? "camera motion vectors (mirror_mv camera / mirror mode 4: no per-draw ids)"   // v0.10.2
-                               : "per-draw motion vectors (draw-id replay on the mirror depth)"), (unsigned long long)fr);
+                   : (g_didCamOnly ? "camera motion vectors from the per-draw consensus (mv_objects 0: no draw-id replay)"
+                                   : "per-draw motion vectors (draw-id replay on the mirror depth)")), (unsigned long long)fr);
         }
     } else if (deferred) {
         ++m.sDeferred;                                    // built at a later Present (one NGX create per Present)
@@ -23526,10 +23784,12 @@ void MirOnContextReset() {
     }
 }
 
-// Alt+F5 (key_mv_drawids): per-draw motion vectors on / off live (mv_objects 2 <-> 0). OFF: nothing is recorded or replayed
-// any more, every draw record (main pass slots and mirror units) is dropped and its draw ids marked invalid, so pass B uses
-// the camera path from the next blit on; the DLSS history is kept. ON: recording starts with the next draws (the first
-// frame has no partner pass: camera R). mv_objects = 1 (the legacy stencil ids) is not switched by this key.
+// Alt+F5 (key_mv_drawids): per-draw motion vectors on / off live (mv_objects 2 <-> 0). OFF (phase 123): the draws are still
+// recorded and paired (the camera R stays the per-draw consensus) but no longer replayed into draw-id targets; every pass's
+// draw ids (main pass slots, forward ids, mirror units) are marked invalid at once, so pass B uses the camera R for every pixel
+// from the next blit on; the records and the DLSS history are kept. ON: the next replays draw the ids again (a pass whose
+// earlier draws were already dropped has id 0 there = the camera R, for that one pass). mv_objects = 1 (the legacy stencil ids)
+// is not switched by this key.
 void ToggleDrawIds(uint64_t n) {
     if (g_objMode == 1) {
         Log("per-draw motion vectors: %s ignored -- dlaa.ini mv_objects = 1 (the v0.9.0 stencil ids); this key switches "
@@ -23539,20 +23799,19 @@ void ToggleDrawIds(uint64_t n) {
     }
     const bool on = g_objMode != 2;
     g_objMode = on ? 2 : 0;
-    g_didCfg = on;
-    if (!on) {
-        g_didOn = false;                                  // no draw of the rest of this frame is recorded (ObjFrameUpdate agrees)
-        for (DrawIdRecord& r : g_didRing) r.Reset();
-        for (DrawIdRecord& r : g_didFwdRing) r.Reset();   // v0.10.0 phase 3
+    g_didCfg = true;                                      // phase 123: both modes record (the consensus camera R)
+    g_didCamOnly = !on;
+    if (!on) {                                            // phase 123: the records stay (consensus); only the ids go
         for (PassSlot& p : g_ring) { p.twin.idValid = false; p.twin.fwdIdValid = false; }
-        for (MirUnit& m : g_mir) { m.rec.Reset(); m.ps.twin.idValid = false; }
-        g_medoidDropBits = 0; g_eyeDropBits[0] = g_eyeDropBits[1] = 0;   // v0.10.0 phase 8: the medoid path is needed again
+        for (MirUnit& m : g_mir) m.ps.twin.idValid = false;
     }
     Log("per-draw motion vectors %s (%s, Present #%llu) -- %s", on ? "ON (mv_objects = 2)" : "OFF (mv_objects = 0)",
         KeyName(KA_DRAWID_TOGGLE), (unsigned long long)n,
-        on ? "G-buffer draws are recorded and replayed into draw-id targets again (main view and mirrors); moving draws get "
-             "their own motion vector from the next frame on"
-           : "every pixel uses the camera motion vector of its depth layer (main view and mirrors); draw records dropped");
+        on ? "G-buffer draws are replayed into draw-id targets again (main view and mirrors); moving draws get their own "
+             "motion vector from the next frame on"
+           : "no draw gets its own motion vector any more: every pixel uses the camera motion vector of its depth layer (main "
+             "view and mirrors); the draws are still recorded and paired, the camera motion stays the per-draw consensus "
+             "(phase 123), no draw-id replay");
     PlayTones(1, on ? 1200 : 300, 150, 0);
 }
 
@@ -25094,6 +25353,7 @@ void ResetSettings(uint64_t n) {
     g_objMode = 2;
     g_objCfg = false;
     g_didCfg = true;
+    g_didCamOnly = false;                                // phase 123
     // DLAA before tonemap (TogglePreTonemap): dlaa_pre_tonemap 1
     if (g_preCfg != 1 || !g_preOn.load()) { g_preCfg = 1; g_preOn = true; g_preFailed = false; g_preFailRun = 0; }
     g_preStage = -1;                                      // the next frame logs its stage again
@@ -25753,7 +26013,7 @@ void MenuPerfCosts(TuningMenu::Panel& p, bool vr, int sel, wchar_t* sent, size_t
     const bool dlaaOn = g_dlaaOn.load();
     const bool upOn = g_dlssUpscale.load();
     const bool sharpOn = SceneDlaa::Sharpness() > 0.0f;
-    const bool partOn = g_objMode != 0;
+    const bool partOn = g_objMode != 0 || g_didCamOnly;   // phase 123: mv_objects 0 still records + pairs (the camera R)
     const bool mirOn = g_mirOn.load() && MirMode() != 0;
     const bool fwdOn = g_fwdCfg && g_fwdOn.load();   // (the VR budget guard clears g_fwdOn; its key turns it back on)
     const int area = SceneDlaa::Area();
@@ -26194,7 +26454,7 @@ void CycleMirrors(uint64_t n, int dir, bool vr) {
         vr ? g_mirVrMode : g_mirFlatMode, oldViews, g_mirVrViews, oldMv, MirMvName(vr ? g_mirVrMode : g_mirFlatMode),
         wasOn ? "on" : "off",
         (unsigned long long)n, kWhat[s], s ? " (histories restart)" : "",
-        partsState && !g_didCfg ? " -- per-draw motion vectors are off (mv_objects != 2): the mirrors use camera motion anyway" : "",
+        partsState && (!g_didCfg || g_didCamOnly) ? " -- per-draw motion vectors are off (mv_objects != 2): the mirrors use camera motion anyway" : "",
         s && g_mirCamOnly != oldCam ? " -- mirror_mv is one key for VR and flat: the other kind's mirrors follow it in modes 1 / 2 / 3"
                                     : "");
     if (s == 0) PlayTones(1, 300, 150, 0);
@@ -30524,6 +30784,7 @@ void ResetPassTrackingCore(bool forceDlaaOff) {
     if (g_sceneDepth) { g_sceneDepth->Release(); g_sceneDepth = nullptr; }   // rediscovered by InspectDepth
     SdAliasClear();                                            // v0.10.3 issue #9: the scene depth aliases too (refs released)
     g_sceneW = g_sceneH = 0;
+    g_sdMainW = g_sdMainH = 0;                                 // phase 121 (issue #41): near-size views measure against it
     g_sdStaleSince = kSdNotStale;                              // v0.8.2
     g_tonemapTex = nullptr;
     g_fwdColorTex = nullptr; g_hdrCompTex = nullptr; g_hdrCompLogged = false;   // v0.8.0 HDR blit rule
@@ -31300,7 +31561,7 @@ bool DlaaOffFilePresent() {
 //                                  pick): DLSS render preset for DLAA, applied at NGX feature creation (v0.5.6).
 //                                  Start state; v0.6.5 Shift+F1..F4 select default / E / F / M live (Shift+F12 saves)
 //   sharpness                      float 0..2 (default 0.4; 0 = off; phase 104: was 0..1): FSR1 RCAS sharpen strength after
-//                                  NGX (v0.5.6). Above 1 RCAS extrapolates its change (the lobe stays at AMD's limit); NIS holds 1.
+//                                  NGX (v0.5.6). Above 1 RCAS extrapolates its change (the lobe stays at AMD's limit); NIS gets half (phase 124).
 //                                  Start state; v0.6.5: Shift+F7/F8 change it live in 0.1 steps (the
 //                                  sharpen texture now always exists; Shift+F12 saves)
 //   sharp_radius                   float 1..4 (default 1.5): RCAS ring-tap radius in texels, bilinear (v0.5.8).
@@ -31332,6 +31593,10 @@ bool DlaaOffFilePresent() {
 //   dlss_hdr                       0/1 (default 1, v0.8.0): with Windows HDR on (the game's RGBA16F pipeline) NGX is told
 //                                  the colour is linear HDR (IsHDR); 0 = the float values are passed as display-referred
 //                                  0..1 (no IsHDR). No effect on the 8-bit (SDR) path. Read once at load
+//   dlss_exposure                  0/1 (default 1 since phase 125b, issue #42): 1 = the HDR (IsHDR) units are created without NGX
+//                                  AutoExposure and get an exposure texture (0.18 / log-average luma of their own colour input,
+//                                  GPU, every evaluate; src/dlss_exposure.h). LDR units: no change. key_dlss_exposure
+//                                  (Ctrl+Shift+F8) switches it live (HDR units recreate); Save does not write it
 //   key_<action>                  v0.7.7 re-bindable hotkeys, "[Shift+][Ctrl+][Alt+]Key" or none; see docs/KEYS.md and
 //                                  g_keys[] (key_mode_cycle, key_model_1..4, key_area_down/up, key_sharpen_down/up,
 //                                  key_width_down/up, key_dlaa_toggle, key_save, key_upscale_toggle, key_mv_toggle,
@@ -31531,6 +31796,14 @@ void LoadConfig() {
             if (!strcmp(key, "census"))             { g_censusCfg = v != 0 ? 1 : 0; if (g_censusCfg) CensusRun::g_codeAll = true; continue; }
             if (!strcmp(key, "census_dump"))        { g_censusDumpCfg = v != 0 ? 1 : 0; continue; }
             if (!strcmp(key, "census_max_mb"))      { g_censusMaxMb = v < 16 ? 16 : (v > 4096 ? 4096 : (int)v); continue; }
+            // phase 125 (outside the else-if chain: C1061): DLSS exposure of the HDR units, 0 = NGX AutoExposure, 1 = the GPU
+            // exposure texture (issue #42; phase 125b: 1 is the default; key_dlss_exposure switches it live, Save does not write it)
+            if (!strcmp(key, "dlss_exposure")) {
+                DlaaProcessor::SetExposureHint(v != 0);
+                if (v == 0) Log("dlaa.ini dlss_exposure = 0 (phase 125b): HDR DLAA units use NGX AutoExposure (the old way; dim / thin bright "
+                                "dash text at night with Run DLAA earlier, issue #42); key_dlss_exposure switches it live");
+                continue;
+            }
 #endif
             // phase 70: the VR panel fixed in the cab (outside the else-if chain: C1061)
             if (!strcmp(key, "menu_vr_lock"))      { g_menuVrLock = v != 0 ? 1 : 0; continue; }
@@ -31728,7 +32001,8 @@ void LoadConfig() {
                 // v0.10.0: 0 off, 1 = the v0.9.0 stencil ids (legacy), 2 = per-draw motion vectors (default)
                 g_objMode = v < 0 ? 0 : (v > 2 ? 2 : (int)v);
                 g_objCfg = g_objMode == 1;
-                g_didCfg = g_objMode == 2;
+                g_didCfg = g_objMode != 1;                         // phase 123: 0 records too (consensus camera R)
+                g_didCamOnly = g_objMode == 0;
 #endif
             }
             else if (!strcmp(key, "mv_drawid_instanced")) {                // v0.10.0, 0/1 (default 1 since phase 6b)
@@ -32184,7 +32458,7 @@ void LoadConfig() {
     Log("sharpen (phase 101): sharpen_type=%s (%s)", SceneDlaa::SharpTypeName(),
         SceneDlaa::SharpType() == SceneDlaa::kSharpNis ? "NVIDIA Image Scaling sharpen, sharp_radius not used" : "AMD RCAS");
     Log("sharpen (phase 104): sharpness=%.1f%s sharp_halo=%d %% (%s) sharp_luma=%d (%s)", (double)SceneDlaa::Sharpness(),
-        SceneDlaa::Sharpness() > 1.0f ? (SceneDlaa::SharpType() == SceneDlaa::kSharpNis ? " (NIS holds 1)" : " (RCAS extrapolated)") : "",
+        SceneDlaa::Sharpness() > 1.0f ? (SceneDlaa::SharpType() == SceneDlaa::kSharpNis ? " (NIS at half)" : " (RCAS extrapolated)") : "",
         SceneDlaa::SharpHalo(), SceneDlaa::SharpHalo() > 0 ? "overshoot past the 5-tap range" : "v0.5.9 clamp",
         SceneDlaa::SharpLuma() ? 1 : 0, SceneDlaa::SharpLuma() ? "brightness only" : "per channel");
     g_slOn = g_slCfg || g_slDiagCfg;
@@ -32331,17 +32605,19 @@ void LoadConfig() {
         (double)ObjIds::OriginMargin(), (double)ObjIds::MinPx(), (int)ObjIds::Attach(), (double)ObjIds::CamM(),
         ObjIds::StaticRb(),
         g_objCfg ? "moving world objects get their own motion vectors through stencil ids (upper nibble), see the 'MV objects' lines"
-                 : (g_didCfg ? "off (mv_objects=2 uses the per-draw motion vectors below instead)"
+                 : (g_didCfg ? "off (mv_objects=2 / 0 use the per-draw records below instead)"
                              : "off (moving objects use the camera motion vector as before)"));
     Log("per-draw motion vectors (v0.10.0): mv_objects=%d mv_drawid_instanced=%d mv_drawid_max_m=%.1f mv_drawid_snap_px=%.2f "
         "-- %s", g_objMode, (int)g_didInstancedCfg, (double)DrawIdMv::MaxM(), (double)DrawIdMv::SnapPx(),
-        g_didCfg ? "every world G-buffer draw is replayed into a draw-id target (depth EQUAL) and paired with the previous "
-                   "frame on the GPU; moving draws get R = MVP_prev * inverse(MVP_cur), see the 'MV draw-ids' lines"
-                 : (g_objMode == 1 ? "off (mv_objects=1: the v0.9.0 stencil ids)" : "off (mv_objects=0)"));
+        g_didCamOnly ? "camera only (mv_objects=0, phase 123): every world G-buffer draw is recorded and paired with the "
+                       "previous frame on the GPU for the consensus camera R; no draw-id replay, no draw gets its own motion"
+        : (g_didCfg ? "every world G-buffer draw is replayed into a draw-id target (depth EQUAL) and paired with the previous "
+                      "frame on the GPU; moving draws get R = MVP_prev * inverse(MVP_cur), see the 'MV draw-ids' lines"
+                    : "off (mv_objects=1: the v0.9.0 stencil ids)"));
     Log("per-draw motion vectors phase 3 (v0.10.0): mv_camr_consensus=%d (consensus cluster >= %d draws, agreement %.2f px, "
         "%d world / %d cabin candidates); forward-pass draw ids %s -- %s", (int)DrawIdMv::Consensus(), DrawIdMv::kConsMin,
         (double)(DrawIdMv::SnapPx() > 0.05f ? DrawIdMv::SnapPx() : 0.05f), DrawIdMv::kCandWorld, DrawIdMv::kCandCabin,
-        (g_didCfg && g_fwdCfg) ? "ON (with mv_fwd_depth)" : "off (needs mv_objects=2 and mv_fwd_depth=1)",
+        (g_didCfg && !g_didCamOnly && g_fwdCfg) ? "ON (with mv_fwd_depth)" : "off (needs mv_objects=2 and mv_fwd_depth=1)",
         DrawIdMv::Consensus() ? "the camera R of each layer is the largest cluster of agreeing per-draw R's (the medoid of the "
                                 "sampled candidates is only the fallback), see 'MV camera R' and the camR field of the "
                                 "'MV draw-ids @blit' lines"

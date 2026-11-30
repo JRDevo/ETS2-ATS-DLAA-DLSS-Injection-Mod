@@ -6,9 +6,9 @@
 //   - HDR (compressed values): finite, no NaN / Inf, a bright 20.0 highlight next to 0.05 stays finite and below 65504
 //   - Sharpness 0 = unchanged; NIS differs from RCAS on the edge; more Sharpness = a steeper edge
 // phase 104 (stronger, tunable RCAS): Sharpness 0..2, halo limit (Rcas2.x), brightness-only (Rcas2.y); the CB is 16 floats:
-//   - Sharpness <= 1, halo 0, colour: BIT-IDENTICAL to the pre-104 shader (tests/rcas_pre104_reference.hlsl), RCAS and NIS, LDR + HDR
+//   - Sharpness <= 1, halo 0, colour: BIT-IDENTICAL to the pre-104 shader (tests/rcas_pre104_reference.hlsl), RCAS (and NIS at half the value, phase 124), LDR + HDR
 //   - halo h: the result leaves the 5-tap range by at most h * that range (and does leave it: the overshoot is the point)
-//   - Sharpness 2 steepens a soft edge more than 1; brightness-only = equal per-channel changes; NIS holds 1 above 1; HDR finite
+//   - Sharpness 2 steepens a soft edge more than 1; brightness-only = equal per-channel changes; NIS at 2 differs from 1 (phase 124: half scale); HDR finite
 // Build: tests\build_sharpen_nis_test.bat   Run: build\tests\sharpen_nis_test.exe (exit 0 = all checks passed)
 #include <windows.h>
 #include <d3d11.h>
@@ -268,7 +268,7 @@ int main() {
                         p[j][i] = 0.2126f * q[0] + 0.7152f * q[1] + 0.0722f * q[2];
                     }
                     const float ctr = At(in, W, x, y);
-                    const float ref = std::fmin(std::fmax(ctr + Ref::SharpenY(p, sh), 0.0f), 1.0f);
+                    const float ref = std::fmin(std::fmax(ctr + Ref::SharpenY(p, sh * 0.5f), 0.0f), 1.0f);
                     const float dif = std::fabs(At(out, W, x, y) - ref);
                     ++compared; if (std::fabs(ref - ctr) > 1e-4f) ++sharpened;
                     if (dif > maxErr) { maxErr = dif; worst = kind; }
@@ -277,6 +277,44 @@ int main() {
         }
         CHECK(maxErr < 2e-4f, "CPU reference: max per-pixel error %.6f (picture kind %d) -- the shader is not NVSharpen", maxErr, worst);
         CHECK(sharpened > compared / 10, "CPU reference: only %lld of %lld pixels sharpened -- pictures too weak to test", sharpened, compared);
+    }
+    // 7b. phase 120: the HDR unit runs NVSharpen on the display-like encoding L = sqrt(v / (1 + v)). Grey pictures built as
+    //     v = L^2 / (1 - L^2) (the exact inverse) must give, per pixel, L_out = clamp(L + SharpenY(L), min5, max5) -- the same
+    //     CPU reference as test 7, on L, plus the HDR 5-tap clamp. Before phase 120 NIS saw the linear values (wrong constants).
+    {
+        unsigned rng = 777u;
+        auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return (float)((rng >> 8) & 0xFFFF) / 65535.0f; };
+        float maxErr = 0; long long compared = 0, sharpened = 0;
+        for (int kind = 0; kind < 3; ++kind) {
+            std::vector<float> L((size_t)W * H), in((size_t)W * H * 4);
+            const float bx = 3 + 5 * rnd(), lo = 0.15f + 0.2f * rnd(), hi = 0.55f + 0.35f * rnd();
+            for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+                float v;
+                if (kind == 0)      v = (((int)(x / bx) + (int)(y / bx)) & 1) ? hi : lo;
+                else if (kind == 1) v = (((int)((x + y) / bx)) & 1) ? hi : lo;
+                else                v = lo + (hi - lo) * rnd();
+                if (kind < 2) v += 0.03f * (rnd() - 0.5f);
+                L[(size_t)y * W + x] = v;
+                const float c = v * v, lin = c / (1.0f - c);
+                float* q = &in[((size_t)y * W + x) * 4]; q[0] = q[1] = q[2] = lin; q[3] = 1.0f;
+            }
+            for (float sh : { 0.2f, 0.5f, 0.9f }) {
+                auto out = Run(g, W, H, in, cbOf(sh, true, true));
+                for (int y = 2; y < H - 2; ++y) for (int x = 2; x < W - 2; ++x) {
+                    float p[5][5];
+                    for (int j = 0; j < 5; ++j) for (int i = 0; i < 5; ++i) p[j][i] = L[(size_t)(y + j - 2) * W + (x + i - 2)];
+                    float mn = p[2][2], mx = p[2][2];
+                    for (float t : { p[1][2], p[3][2], p[2][1], p[2][3] }) { mn = std::fmin(mn, t); mx = std::fmax(mx, t); }
+                    const float ref = std::fmin(std::fmax(p[2][2] + Ref::SharpenY(p, sh * 0.5f), mn), mx);
+                    const float o = At(out, W, x, y), enc = std::sqrt(o / (1.0f + o));
+                    maxErr = std::fmax(maxErr, std::fabs(enc - ref));
+                    ++compared; if (std::fabs(ref - p[2][2]) > 1e-4f) ++sharpened;
+                }
+            }
+        }
+        CHECK(maxErr < 1e-3f, "HDR CPU reference: max per-pixel error %.6f -- HDR NIS does not run on the display encoding", maxErr);
+        CHECK(sharpened > compared / 10, "HDR CPU reference: only %lld of %lld pixels sharpened", sharpened, compared);
+        printf("phase 120 (7b): HDR NIS vs CPU reference on display-encoded values, max error %.6f\n", maxErr);
     }
     // 8. phase 101c (audit): an Inf texel must not blank its 5x5 neighbourhood (NaN * 0 weight = NaN before the guard)
     for (int hdr = 0; hdr < 2; ++hdr) {
@@ -290,6 +328,20 @@ int main() {
             if (!std::isfinite(v) || std::fabs(v - o) > 0.2f) ++bad;
         }
         CHECK(bad == 0, "%s: an Inf texel spoiled %d of its 24 neighbours", hdr ? "HDR" : "LDR", bad);
+    }
+    // 8b. phase 120c: HDR, RCAS + NIS: an Inf texel itself stays bright (not black: Inf/(1+Inf) = NaN -> saturate 0 before the cap),
+    //     and Sharpness 0 passes every value through bit-exact (small negatives included)
+    for (int nis = 0; nis < 2; ++nis) {
+        auto in = Picture(W, H, true, 0.3f, 0.6f);
+        float* q = &in[((size_t)(H / 2) * W + W / 2) * 4]; q[0] = q[1] = q[2] = INFINITY;
+        auto out = Run(g, W, H, in, cbOf(0.6f, true, nis != 0));
+        const float v = At(out, W, W / 2, H / 2);
+        CHECK(v > 100.0f, "HDR %s: the Inf texel came out as %.3f (black)", nis ? "NIS" : "RCAS", v);
+        auto in0 = Picture(W, H, true, 0.3f, 0.6f);
+        in0[1] = -0.01f;
+        auto out0 = Run(g, W, H, in0, cbOf(0.0f, true, nis != 0));
+        long long diff = 0; for (size_t i = 0; i < in0.size(); ++i) if (i % 4 != 3 && memcmp(&out0[i], &in0[i], 4) != 0) ++diff;
+        CHECK(diff == 0, "HDR %s Sharpness 0: %lld values changed (must pass through)", nis ? "NIS" : "RCAS", diff);
     }
     // ---- phase 104 --------------------------------------------------------------------------------------------------------------
     ComPtr<ID3D11ComputeShader> refCs;
@@ -332,16 +384,39 @@ int main() {
         long long px = 0, diff = 0;
         for (int hdr = 0; hdr < 2; ++hdr) for (int nis = 0; nis < 2; ++nis) for (float rad : { 1.0f, 1.5f, 2.5f }) {
             if (nis && rad != 1.5f) continue;   // NIS does not read Radius
+            if (hdr) continue;                  // phase 120 / 120b: HDR NIS + RCAS run on display-encoded values (tests 7b / 9f)
             auto in = colourPic(hdr ? 12.0f : 1.0f);
             for (int k = 0; k <= 10; ++k) {
                 const float sh = 0.1f * (float)k;
                 auto now = Run(g, W, H, in, cb104(sh, rad, hdr != 0, nis != 0, 0.0f, false));
-                auto old = Run(g, W, H, in, cb104(sh, rad, hdr != 0, nis != 0, 0.0f, false), refCs.Get());
+                auto old = Run(g, W, H, in, cb104(nis ? sh * 0.5f : sh, rad, hdr != 0, nis != 0, 0.0f, false), refCs.Get());   // phase 124: NIS at s = pre-104 NIS at s / 2
                 for (size_t i = 0; i < now.size(); ++i) { ++px; if (memcmp(&now[i], &old[i], 4) != 0) ++diff; }
             }
         }
         CHECK(diff == 0, "Sharpness <= 1, halo 0, colour: %lld of %lld values differ from the pre-104 shader", diff, px);
         printf("phase 104 (a): %lld values compared with the pre-104 shader, %lld differ\n", px, diff);
+    }
+    // 9. (f) phase 120b: HDR RCAS runs on the encoded value L = sqrt(v / (1 + max3 v)). A picture built as v = Lc^2 / (1 - max3 Lc^2)
+    //    (the exact inverse per pixel), Radius 1 (exact texel taps), halo 0, colour mode: encode(HDR out) == LDR out on L.
+    {
+        float maxErr = 0;
+        const auto L = midRange(colourPic(1.0f));
+        std::vector<float> in(L.size());
+        for (size_t i = 0; i < L.size(); i += 4) {
+            float m = 0; for (int c = 0; c < 3; ++c) m = std::fmax(m, L[i + c] * L[i + c]);
+            for (int c = 0; c < 3; ++c) in[i + c] = L[i + c] * L[i + c] / (1.0f - m);
+            in[i + 3] = 1.0f;
+        }
+        for (float sh : { 0.3f, 1.0f, 1.8f }) {
+            auto ldr = Run(g, W, H, L, cb104(sh, 1.0f, false, false, 0.0f, false));
+            auto hdr = Run(g, W, H, in, cb104(sh, 1.0f, true, false, 0.0f, false));
+            for (size_t i = 0; i < hdr.size(); i += 4) {
+                float m = 0; for (int c = 0; c < 3; ++c) m = std::fmax(m, hdr[i + c]);
+                for (int c = 0; c < 3; ++c) maxErr = std::fmax(maxErr, std::fabs(std::sqrt(hdr[i + c] / (1.0f + m)) - ldr[i + c]));
+            }
+        }
+        CHECK(maxErr < 1e-3f, "HDR RCAS: encoded output differs from LDR RCAS on the encoded picture by %.6f", maxErr);
+        printf("phase 120b (9f): HDR RCAS vs LDR RCAS on display-encoded values, max error %.6f\n", maxErr);
     }
     // 9. (b) halo h: LDR, Radius 1 (the ring taps are exact texels, so the CPU knows the 5-tap range): the result stays inside
     //    [mn5 - h * range, mx5 + h * range] and does overshoot somewhere
@@ -407,13 +482,13 @@ int main() {
         printf("phase 104 (d): brightness only, halo %.2f S %.1f: %lld of %lld sharpened pixels equal per channel; luma past the "
                "limit %.6f; colour mode channel spread %.4f\n", h, sh, equal, sharp, lumaOut, coSpread);
     }
-    // 9. (e) NIS holds 1 above 1 (bit-identical to 1); HDR RCAS at 2 with halo 50 %: finite, >= 0, < 65504, no firefly
+    // 9. (e) phase 124: NIS at 2 is stronger than at 1 (half scale, 2 = the SDK maximum); HDR RCAS at 2 with halo 50 %: finite, >= 0, < 65504, no firefly
     {
         for (int hdr = 0; hdr < 2; ++hdr) {
             auto in = colourPic(hdr ? 12.0f : 1.0f);
             auto n1 = Run(g, W, H, in, cb104(1.0f, 1.5f, hdr != 0, true, 0.5f, true));
             auto n2 = Run(g, W, H, in, cb104(2.0f, 1.5f, hdr != 0, true, 0.5f, true));
-            CHECK(memcmp(n1.data(), n2.data(), n1.size() * 4) == 0, "%s NIS: sharpness 2 differs from 1 (the slider must hold at 1)",
+            CHECK(memcmp(n1.data(), n2.data(), n1.size() * 4) != 0, "%s NIS: sharpness 2 equals 1 (phase 124: the slider must reach 2)",
                   hdr ? "HDR" : "LDR");
         }
         const auto edge = Picture(W, H, true, 0.05f, 20.0f);

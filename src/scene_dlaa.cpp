@@ -5,6 +5,7 @@
 #include "gpu_perf.h"
 #include "outside_aa.h"                                // phase 81
 #include "motion_blur.h"                               // phase 100
+#include "dlss_exposure.h"                             // phase 125 (the shader registered here)
 #include "shader_cache.h"
 #include "game_taa.h"                                  // phase 82: GameTaa::SplitX
 #include "log.h"
@@ -325,7 +326,8 @@ static const float kRcasLimit = 0.25 - (1.0 / 16.0);
 float Luma(float3 c) { return 0.25 * c.r + 0.5 * c.g + 0.25 * c.b; }
 float Max3(float3 c) { return max(c.r, max(c.g, c.b)); }
 // v0.8.0 reversible tonemapper (HDR only): linear >= 0 -> [0, 1) and back (exact inverse for max3 >= 0).
-float3 HdrCompress(float3 c) { return c / (1.0 + max(Max3(c), 0.0)); }
+// phase 120c (Fable review): Inf is capped first -- Inf / (1 + Inf) = NaN, which SharpEnc's saturate turned into a black pixel
+float3 HdrCompress(float3 c) { c = min(c, 65504.0); return c / (1.0 + max(Max3(c), 0.0)); }
 float3 HdrExpand(float3 c)   { return c / max(1.0 - max(Max3(c), 0.0), 1.0e-5); }
 
 // phase 101 NIS SHARPEN (issue #34; dlaa.ini sharpen_type = nis, Mode.w = 1): the sharpen-only path of the NVIDIA Image Scaling
@@ -334,6 +336,17 @@ float3 HdrExpand(float3 c)   { return c / max(1.0 - max(Max3(c), 0.0), 1.0e-5); 
 // follow the centre luma (less on bright pixels) and a contrast-ratio test damps it near one-sided edges (halo control). The
 // result is added to all three channels. Sharpness 0..1 = the SDK's slider (the SDK constants of NVSharpenUpdateConfig, SDR).
 // HDR units run it on the same reversibly compressed values as RCAS. Radius is not used (NIS has a fixed 5x5 footprint).
+// phase 120 (issue #34 follow-up): the SDK's constants (luma ramp 0.45..0.9, edge threshold 64/1024, limit = f * luma) are for a
+// DISPLAY-encoded picture. The HDR unit's compressed values c / (1 + max3) are still linear light (a mid-grey scene pixel ~0.2), so
+// NIS saw almost every pixel as dark: full strength everywhere, a halo limit near 0 only on the darkest pixels, edge tests at the
+// wrong contrast -- in VR it looked worse than RCAS. The HDR unit now runs NIS on sqrt(compressed) (gamma 2, a display-like
+// encoding; compressed is already a Reinhard tone curve) and squares back before the expand. LDR units already hold display
+// values (the UNORM twin of the game's sRGB texture keeps the encoded bytes), so LDR is unchanged.
+// phase 120b: RCAS (HDR unit) uses the same encoding -- AMD's FSR 1 guidance is RCAS on a perceptual (gamma 2) input; on the
+// linear compressed values dark areas got too much lobe and bright areas too little. The HDR guards (no new negative, max3 < 1)
+// hold in the encoded space too (encoded values are 0..1, the square keeps max3 < 1).
+float3 SharpEnc(float3 c) { return sqrt(saturate(c)); }
+float3 SharpDec(float3 c) { return c * c; }
 float NisY(float3 c) { return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b; }
 static const float kNisDetectRatio = 2.0 * 1127.0 / 1024.0;
 static const float kNisDetectThres = 64.0 / 1024.0;
@@ -413,8 +426,10 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     // phase 57 (perf): LDR unit at Sharpness 0 (the pass runs only for the border blend): the RCAS lobe is exactly 0,
     // so c = e and the result is saturate(centre) -- skip the 4 ring taps + the limiter maths. Shader-uniform branch
     // (constant buffer). Not taken for HDR: the compress / expand round trip is not bit-exact, so HDR keeps the full path.
-    if (!hdr && Sharpness <= 0.0) {
-        res = saturate(e0.rgb);
+    // phase 120c (Fable review): HDR at Sharpness 0 passes the value through too (RCAS ran the encode / decode round trip,
+    // which since 120b also zeroed small negatives) -- same as the NIS path below.
+    if (Sharpness <= 0.0) {
+        res = hdr ? e0.rgb : saturate(e0.rgb);
     } else if (Mode.w > 0.5) {                          // phase 101: NIS sharpen (shader-uniform branch, constant buffer)
         if (Sharpness <= 0.0) {
             res = e0.rgb;                               // HDR at 0 (border blend only): unchanged
@@ -425,14 +440,15 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
                 [unroll] for (int x = 0; x < 5; ++x) {
                     const int2 q = clamp(p + int2(x - 2, y - 2), int2(0, 0), int2((int)w - 1, (int)h - 1));
                     float3 t = Src.Load(int3(q, 0)).rgb;
-                    if (hdr) t = HdrCompress(t);
+                    if (hdr) t = SharpEnc(HdrCompress(t));   // phase 120: display-like values for the SDK constants
                     ny[y][x] = NisY(t);
                     if ((x == 2 && y >= 1 && y <= 3) || (y == 2 && x >= 1 && x <= 3)) { mn5 = min(mn5, t); mx5 = max(mx5, t); }
                 }
             }
-            const float3 e = hdr ? HdrCompress(e0.rgb) : e0.rgb;
-            // phase 104: the slider goes to 2 for RCAS; NIS keeps the SDK's 0..1 range (identical below 1, held at 1 above)
-            float d = NisSharpenY(ny, min(Sharpness, 1.0));
+            const float3 e = hdr ? SharpEnc(HdrCompress(e0.rgb)) : e0.rgb;
+            // phase 124: NIS gets HALF the slider (0..2 -> the SDK's 0..1): at 1.2 (crisp) the old min(s, 1) ran NIS at its
+            // maximum -- blocky in the user's VR test 2026-11-30. 2 = the SDK maximum; RCAS unchanged.
+            float d = NisSharpenY(ny, saturate(Sharpness * 0.5));
             // phase 101c (audit): an Inf / NaN texel (FP16 specular overflow) makes d NaN for every pixel whose 5x5 window holds it
             // (NaN * weight 0 is still NaN) -- a black (LDR) or dark (HDR) 5x5 square. No sharpening there instead.
             if (!(abs(d) < 1.0e30)) d = 0.0;
@@ -440,7 +456,8 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
             // a thin bright feature (lamp, chrome glint at compressed 0.95) became a 26x firefly. Keep the result inside the 5-tap
             // range like RCAS does: max3 stays below 1 (finite expand), no fixed cap (highlights above linear 499 are kept).
             // LDR keeps the SDK behaviour (saturate only).
-            res = hdr ? min(HdrExpand(clamp(e + d, mn5, mx5)), 65504.0) : saturate(e + d);
+            // phase 120: the 5-tap clamp runs on the encoded values (all in 0..1, below 1 for finite input), then decode + expand
+            res = hdr ? min(HdrExpand(SharpDec(clamp(e + d, mn5, mx5))), 65504.0) : saturate(e + d);
         }
     } else {
         float3 b = Src.SampleLevel(LinearClampSampler, uv + float2(0.0, -Radius) / size, 0).rgb;
@@ -449,8 +466,8 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         float3 g = Src.SampleLevel(LinearClampSampler, uv + float2(0.0,  Radius) / size, 0).rgb;
         float4 e = e0;
         if (hdr) {
-            e.rgb = HdrCompress(e0.rgb);
-            b = HdrCompress(b); d = HdrCompress(d); f = HdrCompress(f); g = HdrCompress(g);
+            e.rgb = SharpEnc(HdrCompress(e0.rgb));   // phase 120b: perceptual (gamma 2) values, like NIS
+            b = SharpEnc(HdrCompress(b)); d = SharpEnc(HdrCompress(d)); f = SharpEnc(HdrCompress(f)); g = SharpEnc(HdrCompress(g));
         }
         const float bL = Luma(b), dL = Luma(d), fL = Luma(f), gL = Luma(g);
         const float mn4 = min(min(bL, dL), min(fL, gL));
@@ -494,7 +511,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         } else {
             c = clamp(c, mn5, mx5);
         }
-        res = hdr ? min(HdrExpand(c), 65504.0) : saturate(c);   // v0.8.0 HDR: back to linear, no 0..1 clamp
+        res = hdr ? min(HdrExpand(SharpDec(c)), 65504.0) : saturate(c);   // v0.8.0 HDR: back to linear (120b: decode first)
     }
     if (Blend > 0.5) {
         float mask = 1.0;
@@ -826,6 +843,8 @@ void SceneDlaa::RegisterShaders() {
                      "PSMain", "ps_5_0");
     ShaderCache::Add(ShaderCache::kMotionBlurCs, MotionBlur::kMotionBlurShader, sizeof(MotionBlur::kMotionBlurShader) - 1,
                      "motion_blur", "CSMain", "cs_5_0");   // phase 100
+    ShaderCache::Add(ShaderCache::kDlssExposureCs, DlssExposure::kDlssExposureShader, sizeof(DlssExposure::kDlssExposureShader) - 1,
+                     "dlss_exposure", "CSMain", "cs_5_0");   // phase 125 (DlaaProcessor creates + runs it, dlaa.cpp)
 }
 
 bool SceneDlaa::ShadersReady() { return ShaderCache::Done(); }
@@ -1543,16 +1562,30 @@ bool SceneDlaa::EnsureOwnTwin(ID3D11Device* dev) {
 // ---- v0.10.0 phase 8 slot pool (see DepthTwin::ReleaseToPool) ----
 namespace {
 constexpr int kPoolN = 8;
-struct PoolDepth { ComPtr<ID3D11Texture2D> tex; ComPtr<ID3D11ShaderResourceView> srv, stencilSrv; uint32_t w = 0, h = 0; };
+// phase 121 (issue #41): a multi-screen rig whose screens render at two scene sizes (2568x1440 + 2560x1440) hands the pool both
+// sizes every frame. Before, a lookup DROPPED every entry of another size (right for a resolution change), so the passes of the
+// two sizes destroyed each other's textures and every pass re-created its depth twin / forward depth / ids / bias mask. With
+// mixed sizes (inject.cpp: a near-size scene view was accepted, DepthTwin::SetPoolMixedSizes) an entry of another size is SKIPPED
+// and only dropped after kPoolMissMax skips (a real resolution change still frees the old size, ~1-2 s later). Off = as before.
+// phase 121b (issue #41 review): in mixed mode a lookup scans the WHOLE pool (not only up to its match), so every entry of another
+// size counts a miss per lookup -- an entry behind the match used to never age. A real size change switches mixed mode off
+// (inject.cpp InspectDepth): the old sizes are then dropped at the next lookups, as before phase 121.
+constexpr uint32_t kPoolMissMax = 240;
+bool g_poolMixed = false;
+// true = keep the mismatching entry (counts the skip); false = drop it (as before phase 121)
+bool PoolKeep(uint32_t& miss) { return g_poolMixed && ++miss <= kPoolMissMax; }
+struct PoolDepth { ComPtr<ID3D11Texture2D> tex; ComPtr<ID3D11ShaderResourceView> srv, stencilSrv; uint32_t w = 0, h = 0;
+                   uint32_t miss = 0; };   // phase 121: lookups that skipped it (mixed sizes)
 struct PoolFwd { ComPtr<ID3D11Texture2D> tex; ComPtr<ID3D11DepthStencilView> dsv; ComPtr<ID3D11ShaderResourceView> srv;
                  uint32_t w = 0, h = 0;
+                 uint32_t miss = 0;                      // phase 121
                  uint32_t shift = 0;                     // v0.10.0 phase 9: + the 1/2-size forward-id target and dummy RT0
                  ComPtr<ID3D11Texture2D> idTex, dummyTex; ComPtr<ID3D11RenderTargetView> idRtv, dummyRtv;
                  ComPtr<ID3D11ShaderResourceView> idSrv; };
 struct PoolIds { ComPtr<ID3D11Texture2D> tex; ComPtr<ID3D11RenderTargetView> rtv; ComPtr<ID3D11ShaderResourceView> srv;
-                 uint32_t w = 0, h = 0; bool twoCh = false; };
+                 uint32_t w = 0, h = 0; bool twoCh = false; uint32_t miss = 0; };   // phase 121: + miss
 struct PoolBias { ComPtr<ID3D11Texture2D> tex; ComPtr<ID3D11RenderTargetView> rtv; ComPtr<ID3D11ShaderResourceView> srv;   // phase 49
-                  uint32_t w = 0, h = 0; };
+                  uint32_t w = 0, h = 0; uint32_t miss = 0; };   // phase 121: + miss
 PoolDepth g_poolDepth[kPoolN];
 PoolFwd   g_poolFwd[kPoolN];
 PoolIds   g_poolIds[kPoolN];
@@ -1614,6 +1647,8 @@ DepthTwin::PoolStats DepthTwin::GetPoolStats() {
     return st;
 }
 
+void DepthTwin::SetPoolMixedSizes(bool on) { g_poolMixed = on; }   // phase 121 (issue #41)
+
 void DepthTwin::PoolShutdown() {
     for (PoolDepth& p : g_poolDepth) { if (p.tex) { --g_aliveDepth; g_aliveMb -= TexMb(p.w, p.h, 8); } p = PoolDepth(); }
     for (PoolFwd& p : g_poolFwd) { if (p.tex) { --g_aliveFwd; g_aliveMb -= TexMb(p.w, p.h, FwdBpp(p.shift)); } p = PoolFwd(); }
@@ -1628,11 +1663,15 @@ bool DepthTwin::Snapshot(ID3D11DeviceContext* ctx, ID3D11Texture2D* depth, bool 
     if (!tex && pooled) {                                // v0.10.0 phase 8: a pooled twin of this size first
         for (PoolDepth& p : g_poolDepth) {
             if (!p.tex) continue;
-            if (p.w != td.Width || p.h != td.Height) { --g_aliveDepth; g_aliveMb -= TexMb(p.w, p.h, 8); p = PoolDepth(); continue; }
+            if (p.w != td.Width || p.h != td.Height) {
+                if (PoolKeep(p.miss)) continue;          // phase 121: the other live scene size
+                --g_aliveDepth; g_aliveMb -= TexMb(p.w, p.h, 8); p = PoolDepth(); continue;
+            }
+            if (tex) continue;                           // phase 121b: taken already (mixed: the scan goes on to age the rest)
             tex = std::move(p.tex); srv = std::move(p.srv); stencilSrv = std::move(p.stencilSrv); w = p.w; h = p.h;
             p = PoolDepth();
             ++g_poolReused;
-            break;
+            if (!g_poolMixed) break;                     // phase 121b: mixed sizes -- scan on, every other-size entry counts a miss
         }
     }
     if (!tex || w != td.Width || h != td.Height) {
@@ -1675,14 +1714,16 @@ bool DepthTwin::EnsureFwd(ID3D11Device* dev, uint32_t sw, uint32_t sh, uint32_t 
         for (PoolFwd& p : g_poolFwd) {
             if (!p.tex) continue;
             if (p.w != fw || p.h != fh || p.shift != shift) {
+                if ((p.w != fw || p.h != fh) && PoolKeep(p.miss)) continue;   // phase 121: the other live scene size
                 --g_aliveFwd; g_aliveMb -= TexMb(p.w, p.h, FwdBpp(p.shift)); p = PoolFwd(); continue;
             }
+            if (fwdTex) continue;                        // phase 121b: taken already
             fwdTex = std::move(p.tex); fwdDsv = std::move(p.dsv); fwdSrv = std::move(p.srv); fwdW = p.w; fwdH = p.h;
             fwdShift = p.shift; fwdIdTex = std::move(p.idTex); fwdIdRtv = std::move(p.idRtv); fwdIdSrv = std::move(p.idSrv);
             fwdDummyTex = std::move(p.dummyTex); fwdDummyRtv = std::move(p.dummyRtv);
             p = PoolFwd();
             ++g_poolReused;
-            break;
+            if (!g_poolMixed) break;                     // phase 121b: mixed sizes -- scan on, every other-size entry counts a miss
         }
     }
     if (fwdTex && fwdDsv && fwdSrv && fwdW == fw && fwdH == fh && fwdShift == shift && fwdDummyRtv &&
@@ -1727,13 +1768,17 @@ bool DepthTwin::EnsureIds(ID3D11Device* dev, uint32_t iw, uint32_t ih, bool twoC
     if (!idTex && pooled) {                              // v0.10.0 phase 8: a pooled target of this size / format first
         for (PoolIds& p : g_poolIds) {
             if (!p.tex) continue;
-            if (p.w != iw || p.h != ih) { --g_aliveIds; g_aliveMb -= TexMb(p.w, p.h, p.twoCh ? 4 : 2); p = PoolIds(); continue; }
+            if (p.w != iw || p.h != ih) {
+                if (PoolKeep(p.miss)) continue;          // phase 121: the other live scene size
+                --g_aliveIds; g_aliveMb -= TexMb(p.w, p.h, p.twoCh ? 4 : 2); p = PoolIds(); continue;
+            }
             if (p.twoCh != twoCh) continue;              // the other format may still be wanted (kept)
+            if (idTex) continue;                         // phase 121b: taken already
             idTex = std::move(p.tex); idRtv = std::move(p.rtv); idSrv = std::move(p.srv); idW = p.w; idH = p.h;
             idTwoCh = p.twoCh;
             p = PoolIds();
             ++g_poolReused;
-            break;
+            if (!g_poolMixed) break;                     // phase 121b: mixed sizes -- scan on, every other-size entry counts a miss
         }
     }
     if (idTex && idRtv && idSrv && idW == iw && idH == ih && idTwoCh == twoCh) return true;
@@ -1762,11 +1807,15 @@ bool DepthTwin::EnsureBias(ID3D11Device* dev, uint32_t bw, uint32_t bh) {
     if (!biasTex && pooled) {                            // a pooled mask of this size first (as the other slot textures)
         for (PoolBias& p : g_poolBias) {
             if (!p.tex) continue;
-            if (p.w != bw || p.h != bh) { g_aliveMb -= TexMb(p.w, p.h, 1); p = PoolBias(); continue; }
+            if (p.w != bw || p.h != bh) {
+                if (PoolKeep(p.miss)) continue;          // phase 121: the other live scene size
+                g_aliveMb -= TexMb(p.w, p.h, 1); p = PoolBias(); continue;
+            }
+            if (biasTex) continue;                       // phase 121b: taken already
             biasTex = std::move(p.tex); biasRtv = std::move(p.rtv); biasSrv = std::move(p.srv); biasW = p.w; biasH = p.h;
             p = PoolBias();
             ++g_poolReused;
-            break;
+            if (!g_poolMixed) break;                     // phase 121b: mixed sizes -- scan on, every other-size entry counts a miss
         }
     }
     if (biasTex && biasRtv && biasSrv && biasW == bw && biasH == bh) return true;

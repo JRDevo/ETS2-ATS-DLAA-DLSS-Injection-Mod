@@ -947,6 +947,10 @@ public:
     // paired draws that pass the whole origin-free rule (0 = none), o[3] = the smallest origin |w| of an own-pair mover (-1 = no
     // mover), o[4] = the smallest max(|x|, |y|) among the paired draws that passed the DEPTH part but failed the lateral one (-1 =
     // none; the nearest lateral miss)
+    // phase 119 (issue #40): appends " | near-origin movers ..." (the own-pair movers with origin |w| < 0.5 m, grouped by
+    // IndexCount, biggest group first) to buf and restarts the collection
+    void FormatNearMovers(char* buf, size_t cap);
+    void NearMoverAdd(const uint32_t* c);
     void TakeOriginDiag(float o[5]) {
         for (int q = 0; q < 3; ++q) { o[q] = m_ofMax[q]; m_ofMax[q] = 0.0f; }
         o[3] = m_ofMoverMinW; m_ofMoverMinW = -1.0f;
@@ -1050,6 +1054,11 @@ private:
     bool     m_prepHist = false;
     float    m_consDisMax[2] = {};
     float    m_cabSmallDevMax = 0.0f;           // v0.10.0 phase 19 (TakeCabSmallDevMax)
+    // phase 119 (issue #40): near-origin own-pair movers grouped by IndexCount since the last FormatNearMovers
+    struct NearMover { uint32_t ic = 0, flagsOr = 0, n = 0; float wMin = 0, wMax = 0, xMax = 0, yMax = 0; double devSum = 0; };
+    static constexpr int kNearKeys = 16;
+    NearMover m_near[kNearKeys] = {};
+    uint64_t  m_nearAsked = 0, m_nearListed = 0, m_nearDropped = 0, m_nearRb = 0;
     float    m_ofMax[3] = {};                   // v0.10.0 phase 14 round 7 (TakeOriginDiag)
     float    m_ofMoverMinW = -1.0f;
     float    m_ofMissMin = -1.0f;

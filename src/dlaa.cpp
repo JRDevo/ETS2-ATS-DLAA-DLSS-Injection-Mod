@@ -15,7 +15,9 @@
 #ifdef WITH_DLAA
 
 #include "dlaa.h"
+#include "dlss_exposure.h"                             // phase 125: the exposure pass (shader + its constants)
 #include "log.h"
+#include "shader_cache.h"                              // phase 125: the exposure shader's bytecode
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
 #include <atomic>
@@ -44,6 +46,9 @@ uint32_t           g_presetGen  = 0;
 uint32_t           g_presetFallbacks = 0;     // live preset creates that failed -> default
 // phase 60: MVLowRes also in DLAA mode = DLSS dilates our MVs by depth (dlaa.ini dlaa_mv_dilate). Render thread.
 bool               g_mvDilate   = true;
+// phase 125: dlaa.ini dlss_exposure (issue #42): HDR units created without AutoExposure + a GPU exposure texture. Render thread.
+// phase 125b: ON by default (tested 2026-11-30: night dash text -28 % -> -2 % vs DLAA off); dlss_exposure = 0 = NGX AutoExposure.
+bool               g_expoHint   = true;
 
 // v0.7.8 creation budget: at most ONE NGX feature create per Present (BeginFrame), so two units (VR: two eyes, two
 // preview targets) or two live preset recreates never stack into one long frame. Render thread only.
@@ -257,11 +262,11 @@ const char* DlaaProcessor::QualityName() const { return PerfQualityName(m_perfQ)
 const char* DlaaProcessor::SizeText(char* buf, size_t cap) const {
     if (!Upscaling())
         snprintf(buf, cap, "%ux%u native (DLAA%s)%s", m_width, m_height, g_mvDilate ? ", MVLowRes: DLSS dilates the MVs" : "",
-                 m_hdr ? ", HDR input (IsHDR)" : "");   // phase 60
+                 m_hdr ? (m_expoOn ? ", HDR input (IsHDR, exposure texture: dlss_exposure 1)" : ", HDR input (IsHDR)") : "");   // phase 60 / 125
     else
         snprintf(buf, cap, "%ux%u -> %ux%u (DLSS %s, ratio x%.3f / y%.3f, MVLowRes%s)", m_width, m_height, m_outW, m_outH,
                  PerfQualityName(m_perfQ), (double)m_outW / (double)m_width, (double)m_outH / (double)m_height,
-                 m_hdr ? ", HDR input (IsHDR)" : "");
+                 m_hdr ? (m_expoOn ? ", HDR input (IsHDR, exposure texture: dlss_exposure 1)" : ", HDR input (IsHDR)") : "");
     return buf;
 }
 
@@ -291,6 +296,9 @@ void DlaaProcessor::SetMvDilate(bool on) {
     ++g_presetGen;                                     // phase 60: a creation flag -> every feature recreates (as a preset change)
 }
 bool DlaaProcessor::MvDilate() { return g_mvDilate; }
+// phase 125: no generation bump -- only HDR units compare it (Evaluate), LDR units never recreate for it
+void DlaaProcessor::SetExposureHint(bool on) { g_expoHint = on; }
+bool DlaaProcessor::ExposureHint() { return g_expoHint; }
 uint32_t DlaaProcessor::PresetFallbacks() { return g_presetFallbacks; }
 
 bool DlaaProcessor::CreateFeature(bool depthInverted) {
@@ -337,8 +345,16 @@ bool DlaaProcessor::CreateFeatureOnce(bool depthInverted, int perfQuality) {
     // post-tonemap eyes, the mirrors and the menu units are LDR and are now created without it. The audit expects at
     // most ~0.02-0.05 ms per eye saved; compare the `ngx` figure of the `DLAA GPU cost eye N` log line before / after.
     // (dlss_hdr = 0 on an RGBA16F unit: m_hdr is false there too -- display-referred values, treated as LDR, no flag.)
+    // phase 125 (dlaa.ini dlss_exposure = 1, issue #42 test): an HDR unit is created WITHOUT AutoExposure when its exposure pass is
+    // available (EnsureExposure: the shader compiled, the 1x1 texture made); Evaluate then hands NGX the GPU exposure texture. Not
+    // available yet = AutoExposure as before (logged; Evaluate recreates once the shader is ready). Mode 0: EnsureExposure is not
+    // even called -- the flags are exactly the old ones.
+    const bool wasExpo = m_expoOn;
+    m_expoAsked = g_expoHint;
+    const bool expoHint = m_hdr && g_expoHint && EnsureExposure();
+    m_expoOn = false;
     int flags = 0;
-    if (m_hdr)         flags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
+    if (m_hdr && !expoHint) flags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
     if (depthInverted) flags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
     // phase 60: DLAA too (dlaa_mv_dilate): our MVs ARE at the input resolution, and only with this flag does DLSS dilate them
     // (thin wires / cables: the pixels next to them take the wire's motion instead of the sky's).
@@ -366,6 +382,15 @@ bool DlaaProcessor::CreateFeatureOnce(bool depthInverted, int perfQuality) {
     }
     m_perfQ = perfQuality;
     m_depthInverted = depthInverted;
+    m_expoOn = expoHint;                               // phase 125
+    m_expoSnap = true;
+    if (m_hdr && (g_expoHint || wasExpo))
+        Log("DLSS exposure (phase 125): eye %d HDR feature created %s", m_eye,
+            expoHint ? "WITHOUT AutoExposure -- NGX gets the exposure texture (0.18 / log-average luma of this unit's colour input, GPU, "
+                       "every evaluate)"
+                     : (g_expoHint ? "WITH AutoExposure -- the exposure pass is not available (shader not compiled yet = retried once it "
+                                     "is; failed = see the ERROR line)"
+                                   : "WITH AutoExposure again (dlss_exposure 0)"));
     return true;
 }
 
@@ -406,6 +431,19 @@ bool DlaaProcessor::Evaluate(ID3D11DeviceContext* ctx,
             m_eye, SizeText(sz, sizeof(sz)), g_presetName,
             g_preset == NVSDK_NGX_DLSS_Hint_Render_Preset_Default ? " (driver pick)" : "");
     }
+    // phase 125: dlss_exposure changed (key_dlss_exposure) -> HDR units only recreate (AutoExposure flag), one per Present like a
+    // preset change; also once the exposure shader became ready for a unit created in hint mode before it was. Mode 0 with no
+    // change: the condition is false at its first two tests (nothing else is looked at).
+    if (m_hdr && (m_expoAsked != g_expoHint ||
+                  (g_expoHint && !m_expoOn && !m_expoTried && m_feature && ShaderCache::Ready(ShaderCache::kDlssExposureCs))) &&
+        (!m_feature || CreateBudgetFree())) {
+        if (!CreateFeature(m_depthInverted)) {
+            LogErr("DLAA: CreateFeature for dlss_exposure %d FAILED on eye %d -- no DLSS on this eye until the next change", (int)g_expoHint,
+                m_eye);
+            return false;
+        }
+        recreated = true;
+    }
     if (!m_feature) return false;
 
     // DepthInverted is a creation flag -- recreate if the caller flipped it.
@@ -445,6 +483,13 @@ bool DlaaProcessor::Evaluate(ID3D11DeviceContext* ctx,
     // phase 49: the helper sets the mask parameter on EVERY evaluate (null clears it: m_params is reused across frames)
     ep.pInBiasCurrentColorMask = biasRes;
     ep.InBiasCurrentColorSubrectBase = { 0u, 0u };
+    // phase 125 (dlss_exposure = 1, a feature created without AutoExposure): this evaluate's exposure, computed on the GPU from this
+    // unit's own colour input right here (in order on `ctx`, before NGX reads it). The callers (SceneDlaa) save + restore the
+    // compute state around Evaluate (CsState). Mode 0: m_expoOn is false -> nothing runs, the parameter stays null as before.
+    if (m_expoOn) {
+        RunExposure(ctx, color, p.reset || recreated || m_expoSnap);
+        ep.pInExposureTexture = m_expoTex;
+    }
 
     NVSDK_NGX_Result r;
     {
@@ -454,6 +499,7 @@ bool DlaaProcessor::Evaluate(ID3D11DeviceContext* ctx,
 
     colorRes->Release(); depthRes->Release(); mvRes->Release(); outRes->Release();
     if (biasRes) biasRes->Release();
+    if (m_expoOn) ExposureStats(ctx);                  // phase 125: async read-back + the periodic log line
 
     if (NVSDK_NGX_FAILED(r)) {
         static uint64_t fails = 0;                       // don't spam the log
@@ -468,6 +514,9 @@ bool DlaaProcessor::Evaluate(ID3D11DeviceContext* ctx,
 
 void DlaaProcessor::Shutdown() {
     if (m_feature) { NVSDK_NGX_D3D11_ReleaseFeature(m_feature); m_feature = nullptr; }
+    ReleaseExposure();                                 // phase 125 (device objects: before m_dev goes)
+    m_expoAsked = m_expoOn = m_expoTried = false;
+    m_expoSnap = true;
     if (m_params)  { NVSDK_NGX_D3D11_DestroyParameters(m_params); m_params = nullptr; }
     if (m_ngxInited) {
         m_ngxInited = false;
@@ -482,6 +531,118 @@ void DlaaProcessor::Shutdown() {
     m_perfQ = 0;
     m_depthInverted = false;
     m_hdr = false;
+}
+
+// ---- phase 125: the exposure pass (dlss_exposure = 1) -------------------------------------------------------------------------------
+// Device objects of one unit, made at its first hint-mode create: the shader (ShaderCache, compiled on the worker thread; not ready =
+// false WITHOUT marking a failure, so Evaluate retries once it is), a 1x1 R32_FLOAT texture (UAV: the pass writes it and reads last
+// evaluate's value for the smoothing; SRV bind too, NGX reads it as a texture), a 16-byte constant buffer and a 4-deep staging ring
+// for the log's read-back. A real failure is logged once and the unit stays on AutoExposure until a device change (Shutdown).
+bool DlaaProcessor::EnsureExposure() {
+    if (m_expoCs && m_expoTex && m_expoUav && m_expoCb && m_expoStage[3]) return true;
+    if (m_expoTried || !m_dev) return false;
+    if (!ShaderCache::Ready(ShaderCache::kDlssExposureCs)) return false;
+    m_expoTried = true;                                // one attempt per device
+    size_t size = 0;
+    const void* code = ShaderCache::Code(ShaderCache::kDlssExposureCs, &size);
+    if (!code || !size) {
+        LogErr("DLSS exposure (phase 125): shader compile failed %s -- eye %d stays on AutoExposure",
+            ShaderCache::Error(ShaderCache::kDlssExposureCs), m_eye);
+        return false;
+    }
+    HRESULT hr = m_dev->CreateComputeShader(code, size, nullptr, &m_expoCs);
+    if (SUCCEEDED(hr)) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = 1; td.Height = 1; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R32_FLOAT;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        const float one = 1.0f;
+        const D3D11_SUBRESOURCE_DATA init{ &one, sizeof(float), 0 };
+        hr = m_dev->CreateTexture2D(&td, &init, &m_expoTex);
+        if (SUCCEEDED(hr)) hr = m_dev->CreateUnorderedAccessView(m_expoTex, nullptr, &m_expoUav);
+        td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (int i = 0; i < 4 && SUCCEEDED(hr); ++i) hr = m_dev->CreateTexture2D(&td, nullptr, &m_expoStage[i]);
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = 16; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        hr = m_dev->CreateBuffer(&bd, nullptr, &m_expoCb);
+    }
+    if (FAILED(hr)) {
+        LogErr("DLSS exposure (phase 125): exposure pass setup failed hr=0x%lx -- eye %d stays on AutoExposure", (unsigned long)hr, m_eye);
+        ReleaseExposure();
+        return false;
+    }
+    for (bool& b : m_expoBusy) b = false;
+    m_expoHead = 0; m_expoEvals = m_expoReads = 0; m_expoSum = 0.0; m_expoMin = m_expoMax = m_expoLast = 0.0f;
+    Log("DLSS exposure (phase 125): exposure pass ready for eye %d -- 1x1 R32_FLOAT, <= %ux%u samples of the %ux%u colour input, "
+        "exposure = %.2f / exp(mean(log(%.0e + luma))), clamp %.0e..%.0e, log-space smoothing %.2f per evaluate", m_eye,
+        DlssExposure::kGrid, DlssExposure::kGrid, m_width, m_height, (double)DlssExposure::kMidGray, (double)DlssExposure::kEps,
+        (double)DlssExposure::kMin, (double)DlssExposure::kMax, (double)DlssExposure::kAlpha);
+    return true;
+}
+
+void DlaaProcessor::ReleaseExposure() {
+    if (m_expoCs)  { m_expoCs->Release();  m_expoCs = nullptr; }
+    if (m_expoUav) { m_expoUav->Release(); m_expoUav = nullptr; }
+    if (m_expoTex) { m_expoTex->Release(); m_expoTex = nullptr; }
+    if (m_expoCb)  { m_expoCb->Release();  m_expoCb = nullptr; }
+    for (int i = 0; i < 4; ++i) { if (m_expoStage[i]) { m_expoStage[i]->Release(); m_expoStage[i] = nullptr; } m_expoBusy[i] = false; }
+}
+
+// One 16 x 16 group: <= 64 x 64 samples of `color` (the render sub-rect m_width x m_height from texel 0,0 = what NGX reads) ->
+// m_expoTex. snap = no smoothing (a reset / recreate / the first evaluate). Leaves CS slots t0 / u0..u7 empty (b0 + the shader stay
+// bound: the caller's CsState puts the game's back).
+void DlaaProcessor::RunExposure(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* color, bool snap) {
+    const uint32_t cb[4] = { m_width, m_height, snap ? 1u : 0u, 0u };
+    ctx->UpdateSubresource(m_expoCb, 0, nullptr, cb, 0, 0);
+    ID3D11UnorderedAccessView* const nullUav[8] = {};
+    ctx->CSSetUnorderedAccessViews(0, 8, nullUav, nullptr);   // all 8 slots: a UAV left on the colour input would null its SRV
+    ctx->CSSetShader(m_expoCs, nullptr, 0);
+    ctx->CSSetShaderResources(0, 1, &color);
+    ctx->CSSetUnorderedAccessViews(0, 1, &m_expoUav, nullptr);
+    ctx->CSSetConstantBuffers(0, 1, &m_expoCb);
+    ctx->Dispatch(1, 1, 1);
+    ID3D11ShaderResourceView* const nullSrv[1] = { nullptr };
+    ctx->CSSetUnorderedAccessViews(0, 1, nullUav, nullptr);   // NGX reads m_expoTex next: not bound as a UAV any more
+    ctx->CSSetShaderResources(0, 1, nullSrv);
+    m_expoSnap = false;
+}
+
+// Log only: the value goes through a 4-deep staging ring, mapped with DO_NOT_WAIT (never a stall; a slot still in flight is tried
+// again next evaluate). Immediate context only (a deferred context cannot map a staging texture). Every 600 evaluates of this unit:
+// one line with the newest / average / min / max exposure read back in that window.
+void DlaaProcessor::ExposureStats(ID3D11DeviceContext* ctx) {
+    if (ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+        for (int i = 0; i < 4; ++i) {
+            if (!m_expoBusy[i]) continue;
+            D3D11_MAPPED_SUBRESOURCE ms{};
+            if (ctx->Map(m_expoStage[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms) != S_OK) continue;
+            const float e = *static_cast<const float*>(ms.pData);
+            ctx->Unmap(m_expoStage[i], 0);
+            m_expoBusy[i] = false;
+            if (!(e >= 0.0f) || !(e < 1.0e30f)) continue;   // never expected (the shader clamps); kept out of the stats
+            if (!m_expoReads || e < m_expoMin) m_expoMin = e;
+            if (!m_expoReads || e > m_expoMax) m_expoMax = e;
+            m_expoSum += e; m_expoLast = e; ++m_expoReads;
+        }
+        if (!m_expoBusy[m_expoHead]) {
+            ctx->CopyResource(m_expoStage[m_expoHead], m_expoTex);
+            m_expoBusy[m_expoHead] = true;
+            m_expoHead = (m_expoHead + 1) & 3u;
+        }
+    }
+    if (++m_expoEvals < 600) return;
+    if (m_expoReads) {
+        const double avg = m_expoSum / (double)m_expoReads;
+        Log("DLSS exposure (phase 125) eye %d: x%.1f now, avg x%.1f, min x%.1f, max x%.1f (%u read-backs over %u evaluates) -- "
+            "log-average luma %.3g, NGX gets it as the exposure texture (no AutoExposure)", m_eye, (double)m_expoLast, avg,
+            (double)m_expoMin, (double)m_expoMax, m_expoReads, m_expoEvals, (double)DlssExposure::kMidGray / avg);
+    } else {
+        Log("DLSS exposure (phase 125) eye %d: no read-back in the last %u evaluates (deferred context or GPU busy) -- the exposure "
+            "texture is still computed and used", m_eye, m_expoEvals);
+    }
+    m_expoEvals = m_expoReads = 0; m_expoSum = 0.0; m_expoMin = m_expoMax = 0.0f;
 }
 
 #endif // WITH_DLAA

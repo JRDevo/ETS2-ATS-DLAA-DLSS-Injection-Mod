@@ -2290,6 +2290,33 @@ int RunConvoyScene(Env& E, float snapPx, Totals& tot, bool mutNoCons, bool mutNo
     long long wireFwdPx = 0, plateOkPx = 0, plateFwdPx2 = 0;
     double worstCamPx = 0.0, worstMv[12] = {};
     uint64_t pairedSum = 0, eligSum = 0;
+    // phase 123 (issue #40): a CAMERA-ONLY unit next to the main pipeline = inject.cpp with mv_objects 0 -- the same G-buffer
+    // draws recorded into its own DrawIdRecord and candidates, NO replay (DidReplay: Flush + DropIds), Generate with the record but
+    // no draw-id target. Its camera R must be the main unit's (mv_objects 2) consensus camera R, and pass B must give EVERY pixel
+    // the camera reprojection (no per-draw motion: DidN 0, the convoy / car pixels keep the camera motion).
+    struct CamOnlyUnit {
+        CameraMv cam; CandidateRecord cand; DrawIdRecord rec;
+        ComPtr<ID3D11Texture2D> mv, dOut, stMv, stD;
+        ComPtr<ID3D11UnorderedAccessView> mvUav, dUav;
+    };
+    std::unique_ptr<CamOnlyUnit> co;
+    long long coPx = 0, coBad = 0, coMoverDiff = 0;
+    int coRFrames = 0, coRDiff = 0, coDidN = 0, coConsFrames = 0;
+    double coWorst = 0.0;
+    if (!mutNoCons && !mutNoFwd && !nSh && !g_rstatic) {
+        co.reset(new CamOnlyUnit);
+        const bool okc = co->cam.Init(dev) &&
+            MakeTex(dev, W, H, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &co->mv) &&
+            SUCCEEDED(dev->CreateUnorderedAccessView(co->mv.Get(), nullptr, &co->mvUav)) &&
+            MakeTex(dev, W, H, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &co->dOut) &&
+            SUCCEEDED(dev->CreateUnorderedAccessView(co->dOut.Get(), nullptr, &co->dUav)) &&
+            MakeTex(dev, W, H, DXGI_FORMAT_R16G16_FLOAT, 0, &co->stMv, true) &&
+            MakeTex(dev, W, H, DXGI_FORMAT_R32_FLOAT, 0, &co->stD, true);
+        if (!okc) { printf("S6 camera-only unit resources failed\n"); return 1; }
+        co->cam.SetEgoPixel(0.0f);
+        co->cam.SetEgoOrigin(0.0f);
+        co->cand.Init(dev);
+    }
     std::mt19937 rng(606);
     const FLOAT zero[4] = { 0, 0, 0, 0 };
     const D3D11_RECT sc0 = { 0, 0, W, H };
@@ -2374,6 +2401,7 @@ int RunConvoyScene(Env& E, float snapPx, Totals& tot, bool mutNoCons, bool mutNo
         rec.Reset(); fwdRec.Reset(); cand.Reset();
         cand.SetDropped(cam.MedoidDropBits());          // v0.10.0 phase 8 (mv_medoid_drop)
         for (int q = 0; q < nSh; ++q) sh[q]->BeginFrame();   // v0.10.0 phase 9 (S11)
+        if (co) { co->rec.Reset(); co->cand.Reset(); co->cand.SetDropped(co->cam.MedoidDropBits()); }   // phase 123
         for (int d = 0; d < nd; ++d) {
             const int o = order[d];
             const Obj& ob = objs[o];
@@ -2388,6 +2416,11 @@ int RunConvoyScene(Env& E, float snapPx, Totals& tot, bool mutNoCons, bool mutNo
             rec.Record(ctx1, m.ic, inst ? (UINT)ob.instances : 1u, m.si, m.bv, 0u, inst);
             for (int q = 0; q < nSh; ++q)
                 sh[q]->OnGbufDraw(ctx, ctx1, ring, d, inst ? nullptr : &k, m.ic, inst ? (UINT)ob.instances : 1u, m.si, m.bv, inst);
+            if (co) {                                   // phase 123: the camera-only unit records the same draws
+                if (!inst && co->cand.Count(0) < CandidateRecord::kSlots && !co->cand.Dropped(0))
+                    co->cand.Record(ctx, 0, ring, (UINT)d * 256u + 64u, k);
+                co->rec.Record(ctx1, m.ic, inst ? (UINT)ob.instances : 1u, m.si, m.bv, 0u, inst);
+            }
             if (inst) ctx->DrawIndexedInstanced(m.ic, ob.instances, m.si, m.bv, 0);
             else ctx->DrawIndexed(m.ic, m.si, m.bv);
         }
@@ -2399,6 +2432,7 @@ int RunConvoyScene(Env& E, float snapPx, Totals& tot, bool mutNoCons, bool mutNo
         DrawIdRecord::SetStaticGate(false);
         if (g_rstatic && !nSh) { rsSkip += rec.StaticSkipped(); rsRep += rec.ReplayedDraws(); }
         for (int q = 0; q < nSh; ++q) sh[q]->AfterGbuf(ctx1, v.roDsv.Get(), false);
+        if (co) { co->rec.Flush(ctx1); co->rec.DropIds(); }   // phase 123: inject.cpp DidReplay with g_didCamOnly
         // ---- forward pass: the game's draw (scene depth tested, no write, "over") + the inject.cpp re-draw + record ----
         ID3D11RenderTargetView* crt = v.colorRtv.Get();
         bool fwdCleared = false;
@@ -2457,6 +2491,15 @@ int RunConvoyScene(Env& E, float snapPx, Totals& tot, bool mutNoCons, bool mutNo
                                      nullptr, nullptr, r.fwdSrv.Get(), &rec, r.id2Srv.Get(), mutNoFwd ? nullptr : &fwdRec);
         for (int q = 0; q < nSh; ++q) sh[q]->Generate(ctx, v.twinSrv.Get(), !mutNoFwd);
         if (!ok) { printf("   FAIL Generate (frame %d)\n", f); ++fails; }
+        if (co) {                                       // phase 123: mv_objects 0 = the record, no ids (forward depth as in game)
+            CameraMv::FrameStats cfs;
+            const bool cok = co->cam.Generate(ctx, W, H, 0, 0, W, H, co->cand, v.twinSrv.Get(), co->dUav.Get(), co->mvUav.Get(),
+                                              &cfs, false, nullptr, nullptr, r.fwdSrv.Get(), &co->rec, nullptr, nullptr);
+            ++checks;
+            if (!cok) { ++fails; printf("   FAIL frame %d: camera-only Generate\n", f); }
+            ++checks;
+            if (co->cam.DidN() != 0) { ++fails; ++coDidN; if (coDidN <= 2) printf("   FAIL frame %d: camera-only pass B used %u draw ids\n", f, co->cam.DidN()); }
+        }
         if (f >= 1 && cam.DidN() == 0) { printf("   FAIL frame %d: pass B ran without draw ids\n", f); ++fails; }
         if (f >= 1 && !mutNoFwd && cam.DidN() != (uint32_t)(nd + nf)) {
             printf("   FAIL frame %d: %u draws in the per-draw table, want %d (forward draws dropped)\n", f, cam.DidN(), nd + nf); ++fails;
@@ -2687,6 +2730,62 @@ int RunConvoyScene(Env& E, float snapPx, Totals& tot, bool mutNoCons, bool mutNo
                     printf("   FAIL frame %d: %s #%d MV right on %d of %d px (state %d)\n", f, objs[o].name, o, pxOk[o], pxAll[o], stCur[o]);
             }
         }
+        if (co) {                                       // phase 123: camera-only unit vs the main unit + every pixel = camera R
+            float sv[CameraMv::kSolveFloats], cv[CameraMv::kSolveFloats];
+            const bool rb = cam.ReadSolveBlocking(ctx, sv) && co->cam.ReadSolveBlocking(ctx, cv);
+            M4 Rco;
+            for (int rr = 0; rr < 4; ++rr) for (int c = 0; c < 4; ++c) Rco.m[rr][c] = cv[rr * 4 + c];
+            if (cv[35] > 0.5f) ++coConsFrames;
+            if (f >= 2) {
+                ++checks; ++coRFrames;
+                // the world camera R (rows 0..3) and its consensus info (Solve[8].w = cluster size): the same bits as mv_objects 2
+                if (!rb || memcmp(sv, cv, 16 * sizeof(float)) != 0 || sv[35] != cv[35]) {
+                    ++fails; ++coRDiff;
+                    if (coRDiff <= 3) {
+                        double e = 0;
+                        for (int q = 0; q < 16; ++q) e = std::max(e, (double)std::fabs(sv[q] - cv[q]));
+                        printf("   FAIL frame %d: camera-only camera R != the mv_objects 2 consensus R (max |d| %.3g, cluster %.0f vs %.0f)\n",
+                               f, e, sv[35], cv[35]);
+                    }
+                }
+            }
+            ctx->CopyResource(co->stMv.Get(), co->mv.Get());
+            ctx->CopyResource(co->stD.Get(), co->dOut.Get());
+            D3D11_MAPPED_SUBRESOURCE cM{}, cD{};
+            ctx->Map(co->stMv.Get(), 0, D3D11_MAP_READ, 0, &cM);
+            ctx->Map(co->stD.Get(), 0, D3D11_MAP_READ, 0, &cD);
+            long long badF = 0;
+            for (int y = 0; y < H; ++y) {
+                const uint16_t* cRow = (const uint16_t*)((const uint8_t*)cM.pData + y * cM.RowPitch);
+                const float* dRow = (const float*)((const uint8_t*)cD.pData + y * cD.RowPitch);
+                const uint16_t* mRow = (const uint16_t*)((const uint8_t*)mMv.pData + y * mMv.RowPitch);
+                const uint32_t* tRow = (const uint32_t*)((const uint8_t*)mT.pData + y * mT.RowPitch);
+                for (int x = 0; x < W; ++x) {
+                    const double dd = dRow[x];
+                    const double z = (dd - 0.01) / 0.89;
+                    const double u = (x + 0.5) / W, vv = (y + 0.5) / H;
+                    const double p4[4] = { u * 2 - 1, 1 - vv * 2, std::min(1.0, std::max(0.0, z)), 1.0 };
+                    double c[4];
+                    Xf(Rco, p4, c);
+                    double ex = 0, ey = 0;
+                    if (c[3] > 1e-6) { ex = ((c[0] / c[3]) * 0.5 + 0.5 - u) * W; ey = ((0.5 - (c[1] / c[3]) * 0.5) - vv) * H; }
+                    const double gx = H2F(cRow[x * 2]), gy = H2F(cRow[x * 2 + 1]);
+                    const double err = std::hypot(gx - ex, gy - ey);
+                    const double tol = 0.03 + std::max(std::fabs(ex), std::fabs(ey)) / 1024.0;
+                    ++coPx;
+                    if (err > coWorst) coWorst = err;
+                    if (err > tol) ++badF;
+                    // a pixel of a moving draw: the main unit gives it its own motion, the camera-only unit must not
+                    const uint32_t tObj = tRow[x * 2];
+                    if (f >= 2 && tObj && objs[tObj - 1].kind == kMover &&
+                        std::hypot(H2F(mRow[x * 2]) - gx, H2F(mRow[x * 2 + 1]) - gy) > 0.25) ++coMoverDiff;
+                }
+            }
+            ctx->Unmap(co->stMv.Get(), 0); ctx->Unmap(co->stD.Get(), 0);
+            coBad += badF;
+            ++checks;
+            if (badF) { ++fails; if (coBad == badF) printf("   FAIL frame %d: camera-only unit: %lld px not the camera reprojection\n", f, badF); }
+        }
         if (nSh) {                                      // v0.10.0 phase 9 (S11): the shadow pipelines vs this one
             std::vector<char> moverObj(nObj, 0);
             for (int o = 0; o < nObj; ++o) moverObj[o] = objs[o].kind == kMover ? 1 : 0;
@@ -2701,6 +2800,16 @@ int RunConvoyScene(Env& E, float snapPx, Totals& tot, bool mutNoCons, bool mutNo
     }
     rec.Shutdown(); fwdRec.Shutdown();
     for (int q = 0; q < nSh; ++q) { fails += sh[q]->Finish(&checks); sh[q]->Shutdown(); }   // v0.10.0 phase 9 (S11)
+    if (co) {                                           // phase 123
+        checks += 2;
+        if (coConsFrames < frames - 3) { ++fails; printf("   FAIL camera-only unit: consensus camera R in only %d of %d frames\n", coConsFrames, frames); }
+        if (coMoverDiff < 1000) { ++fails; printf("   FAIL camera-only unit: only %lld mover px differ from the per-draw MVs (the scene must move)\n", coMoverDiff); }
+        printf("   phase 123 camera-only unit (mv_objects 0: records + consensus, no draw-id replay): camera R = the mv_objects 2 "
+               "consensus R in %d of %d frames (bit for bit), consensus in %d frames; pass B: %lld of %lld px off the camera "
+               "reprojection (worst %.4f px), draw ids used in %d frames; mover px that now keep the camera motion: %lld\n",
+               coRFrames - coRDiff, coRFrames, coConsFrames, coBad, coPx, coWorst, coDidN, coMoverDiff);
+        co->rec.Shutdown();
+    }
     // ---- scene-level checks ----
     const DrawIdMv::Stats& ds = cam.DrawIds().GetStats();
     PrintPhase8(ctx, ds, "");

@@ -84,6 +84,8 @@ jobs:
           if not exist build\tests\outside_aa_test.exe exit /b 1
           call tests\build_motion_blur_test.bat
           if not exist build\tests\motion_blur_test.exe exit /b 1
+          call tests\build_dlss_exposure_test.bat
+          if not exist build\tests\dlss_exposure_test.exe exit /b 1
           call tests\build_sharpen_nis_test.bat
           if not exist build\tests\sharpen_nis_test.exe exit /b 1
           call tests\build_shadow_lock_test.bat
@@ -149,6 +151,8 @@ jobs:
         run: build\tests\outside_aa_test.exe
       - name: 'Test motion blur (phase 100, issue #33 -- src/motion_blur.h; WARP: still, smear keeps light, speed weight, upscale, clamp, NaN)'
         run: build\tests\motion_blur_test.exe
+      - name: 'Test DLSS exposure (phase 125, issue #42 -- src/dlss_exposure.h; WARP: night key, all black, NaN, clamp, smoothing, sub-rect)'
+        run: build\tests\dlss_exposure_test.exe
       - name: 'Test NIS sharpen (phase 101, issue #34 -- kRcasShader Mode.w = 1 on WARP: flat stays flat, edges steeper, 0 = off, HDR finite)'
         run: build\tests\sharpen_nis_test.exe
       - name: 'Test own-vehicle shadow grid lock (phase 103 -- src/shadow_lock.h: block signature / false hits, phase -> d, constant camera phase, y flip, forward rows, other sizes; WARP fractional-viewport sign)'

@@ -256,6 +256,7 @@ if (WITH_DLAA)
             "src/outside_aa.h@kOutsideAaShader@cs_5_0@CSMain"   # phase 81 outside AA: in place (CS)
             "src/outside_aa.h@kOutsideAaShader@ps_5_0@PSMain"   #   upscale band draws (PS)
             "src/motion_blur.h@kMotionBlurShader@cs_5_0@CSMain" # phase 100 flat motion blur (issue #33)
+            "src/dlss_exposure.h@kDlssExposureShader@cs_5_0@CSMain" # phase 125 NGX exposure of an HDR unit (issue #42 test)
             "src/inject.cpp@kPvStatsShader"                     # v0.7.8 Ctrl+F10 preview capture metrics
             "src/inject.cpp@kPvDepthAsmShader"                  # v0.7.8 tiled preview picture depth
             "src/inject.cpp@kPvEdgeFillShader")                 # v0.8.1 preview tile edge (zero-guarded fill)
@@ -275,6 +276,7 @@ if (WITH_DLAA)
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/scene_dlaa.cpp"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/outside_aa.h"      # phase 81 (kOutsideAaShader)
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/motion_blur.h"     # phase 100 (kMotionBlurShader)
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/dlss_exposure.h"   # phase 125 (kDlssExposureShader)
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/census.h"          # phase 108 (kCensusTintPs)
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/motion_vectors.cpp"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/preview_blit.cpp"

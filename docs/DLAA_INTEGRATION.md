@@ -1035,8 +1035,9 @@ in `captures/mirror_dlaa_plan.md`.
   line: `unit builds deferred to a later frame W, T in total` and `pre-built units not taken yet K`.
 - **Keys:** `Alt+F6` (`key_mirror_dlaa`) mirror DLAA on / off live (off = the views are left to the game, no jitter; the
   units keep their resources). `Alt+F5` (`key_mv_drawids`) per-draw motion vectors on / off live (`mv_objects` 2 <-> 0,
-  main view and mirrors; off drops every draw record and marks the draw ids invalid, so pass B uses the camera path from
-  the next blit on; `mv_objects = 1` is not switched). `Shift+F12` also saves `mv_objects` and `mirror_dlaa`.
+  main view and mirrors; off marks the draw ids invalid, so pass B uses the camera path from the next blit on; phase 123:
+  the draws are still recorded and paired for the consensus camera R, only the draw-id replay stops; `mv_objects = 1` is
+  not switched). `Shift+F12` also saves `mv_objects` and `mirror_dlaa`.
 - **Debug view** (`Ctrl+F6`): each handled mirror shows the motion-vector view (hue per draw, **magenta** movers, white
   unpaired) inside a frame in its unit's colour -- unit 0 red, 1 green, 2 blue, 3 yellow, 4 cyan, 5 orange, 6 white, 7
   purple (units 8-15 the same at half intensity). A mirror with the normal picture and no frame is not handled. The own

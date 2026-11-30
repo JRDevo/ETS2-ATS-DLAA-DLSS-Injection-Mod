@@ -101,6 +101,7 @@ enum Id : int {
     kCensusMaskPs2,        // census.h           kCensusTintPs / PSMask2 ps_5_0 (phase 115: ... COLOR0 v0 + SV_Position v1)
     kCensusPaintVs,        // census.h           kCensusTintPs / VSPaint vs_5_0 (phase 115: the paint's full-screen triangle)
     kCensusPaintPs,        // census.h           kCensusTintPs / PSPaint ps_5_0 (phase 115: the flashing checkerboard after DLAA)
+    kDlssExposureCs,       // dlss_exposure.h    kDlssExposureShader / CSMain cs_5_0 (phase 125: NGX exposure of an HDR unit, dlss_exposure = 1)
     kCount,
     kCoreLast = kPvEdgeFill  // v0.10.0 phase 17: ids 0..kCoreLast = the core group (compiled first, CoreDone)
 };

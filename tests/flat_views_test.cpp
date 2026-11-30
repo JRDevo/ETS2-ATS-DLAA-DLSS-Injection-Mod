@@ -433,7 +433,40 @@ static void TestPairingAll() {
       CHECK(!p.Known() && p.Changes() == 1, "PermLearner: a different complete frame restarts the count"); }
 }
 
+// phase 121 (issue #41): a G-buffer view near the scene size on a multi-screen backbuffer is another screen's pass
+static void TestNearSceneSize() {
+    printf("NearSceneSize (phase 121, issue #41)\n");
+    using FlatViews::NearSceneSize;
+    // the reporter: Surround 7680x1440, left / centre 2568x1440, right 2560x1440
+    CHECK(NearSceneSize(2560, 1440, 2568, 1440, 7680, 1440), "issue #41: 2560x1440 next to a 2568x1440 scene on 7680x1440");
+    CHECK(NearSceneSize(2568, 1440, 2560, 1440, 7680, 1440), "issue #41 the other way round (2560 adopted first)");
+    CHECK(!NearSceneSize(2568, 1440, 2568, 1440, 7680, 1440), "the scene size itself is not 'near' (issue #9 same-size alias)");
+    // single screen: the backbuffer has the scene's aspect -> never
+    CHECK(!NearSceneSize(2560, 1440, 2568, 1440, 2560, 1440), "single 2560x1440 screen: never");
+    CHECK(!NearSceneSize(3432, 1440, 3440, 1440, 3440, 1440), "single ultrawide: never");
+    // mirrors are far off
+    CHECK(!NearSceneSize(512, 1024, 2568, 1440, 7680, 1440), "mirror 512x1024: no");
+    CHECK(!NearSceneSize(512, 256, 2568, 1440, 7680, 1440), "mirror 512x256: no");
+    // more than 1 % off: a resolution / Scaling change, not a sibling screen
+    CHECK(!NearSceneSize(2520, 1440, 2568, 1440, 7680, 1440), "48 px narrower (1.9 %%): no");
+    CHECK(!NearSceneSize(2568, 1400, 2568, 1440, 7680, 1440), "40 px lower (2.8 %%): no");
+    CHECK(NearSceneSize(2568, 1436, 2568, 1440, 7680, 1440), "4 px lower (0.3 %%): yes");
+    // small scenes: the tolerance never drops below kTolPx
+    CHECK(NearSceneSize(160, 90, 158, 90, 480, 90), "tiny scene: 2 px within kTolPx");
+    CHECK(!NearSceneSize(160, 90, 156, 90, 480, 90), "tiny scene: 4 px is more than 1 %% and kTolPx");
+    // r_scale / supersampling changes the size, not the shape: 3 x 1920x1080 at 2.0 (3840x2160 views) on 5760x1080
+    CHECK(NearSceneSize(3832, 2160, 3840, 2160, 5760, 1080), "supersampled triple screen: yes");
+    CHECK(NearSceneSize(1436, 810, 1440, 810, 5760, 1080), "r_scale 0.75 triple screen: yes");
+    // two screens side by side (2 x 1920 = 3840) and three stacked (1920 x 3240)
+    CHECK(NearSceneSize(1916, 1080, 1920, 1080, 3840, 1080), "dual screen: yes");
+    CHECK(NearSceneSize(1920, 1076, 1920, 1080, 1920, 3240), "stacked triple screen: yes");
+    // zero sizes
+    CHECK(!NearSceneSize(0, 1440, 2568, 1440, 7680, 1440) && !NearSceneSize(2560, 1440, 0, 0, 7680, 1440) &&
+          !NearSceneSize(2560, 1440, 2568, 1440, 0, 0), "zero sizes: no");
+}
+
 int main() {
+    TestNearSceneSize();
     TestPairingAll();
     TestMakeLayout();
     TestPlaceBlit();

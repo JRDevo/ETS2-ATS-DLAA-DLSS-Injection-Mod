@@ -27,6 +27,9 @@ static bool s_mvDilate = true;
 void DlaaProcessor::SetMvDilate(bool on) { s_mvDilate = on; }
 bool DlaaProcessor::MvDilate() { return s_mvDilate; }
 bool DlaaProcessor::NgxInitFailed() { return false; }
+static bool s_expoHint = true;                   // phase 125 dlss_exposure / key_dlss_exposure
+void DlaaProcessor::SetExposureHint(bool on) { s_expoHint = on; }
+bool DlaaProcessor::ExposureHint() { return s_expoHint; }
 
 static int s_checks = 0, s_fails = 0;
 #define CHECK(cond, ...) do { ++s_checks; if (!(cond)) { ++s_fails; printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -1227,6 +1230,25 @@ static void Phase109Rules() {
     WriteIni("beeps = 0\nkey_pole_aa = Alt+F2\n");
     LoadConfig();
     CHECK(g_keys[KA_POLE_AA].vk == VK_F2 && g_keys[KA_POLE_AA].mods == MOD_ALT_BIT, "key_pole_aa = Alt+F2 read");
+    // phase 125: dlss_exposure (test switch, dlaa.ini only + key_dlss_exposure Ctrl+Shift+F8; Save does not write it)
+    {
+        CHECK(g_keys[KA_DLSS_EXPOSURE].vk == VK_F8 && g_keys[KA_DLSS_EXPOSURE].mods == (MOD_SHIFT_BIT | MOD_CTRL_BIT) &&
+              !strcmp(g_keys[KA_DLSS_EXPOSURE].ini, "key_dlss_exposure"), "key_dlss_exposure default Ctrl+Shift+F8");
+        s_expoHint = false;
+        WriteIni("beeps = 0\ndlss_exposure = 1\n");
+        LoadConfig();
+        CHECK(DlaaProcessor::ExposureHint(), "dlss_exposure = 1 read");
+        WriteIni("beeps = 0\ndlss_exposure = 0\n");
+        LoadConfig();
+        CHECK(!DlaaProcessor::ExposureHint(), "dlss_exposure = 0 read");
+        WriteIni("beeps = 0\ndlss_exposure = 2\n");
+        LoadConfig();
+        CHECK(DlaaProcessor::ExposureHint(), "dlss_exposure = 2 (unknown) = 1 (phase 125b: only 0 turns it off)");
+        ToggleDlssExposure(2210);
+        CHECK(!DlaaProcessor::ExposureHint(), "key_dlss_exposure: 1 -> 0");
+        ToggleDlssExposure(2211);
+        CHECK(DlaaProcessor::ExposureHint(), "key_dlss_exposure: 0 -> 1");
+    }
     // the row: without the PS hooks it refuses (and is hidden); with them it switches pole_aa both ways
     g_poleCfg = 0;
     const bool hooked = g_lodPsHooked.load();

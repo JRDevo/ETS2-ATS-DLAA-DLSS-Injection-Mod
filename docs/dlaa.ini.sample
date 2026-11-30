@@ -265,7 +265,9 @@ log_level = 1
 #       this pixel" target and matched with the previous frame on the graphics card; whatever moves on its own gets its
 #       exact motion, everything else keeps the camera motion. No guessing, no object limit.
 #   1 = the v0.9.0 stencil object ids (legacy, kept for comparison; the mv_objects_* keys further down are for 1 only)
-#   0 = off (camera motion only)
+#   0 = off: nothing gets its own motion, every pixel uses the camera motion. Since phase 123 the world draws are still
+#       recorded and paired (not re-drawn) so the camera motion comes from the same consensus as in 2 -- the old camera
+#       estimate alone could pick your own truck / trailer while driving and smear the road (issue #40)
 # mv_objects = 2
 # v0.10.0 (phase 6b): 1 = also draw the instanced draws (a close car's licence plate is one, plus vegetation and small props)
 # into the draw-id target, AND let them take the motion of the part they sit on (the rigid-parent vote below) -- so a plate on a
@@ -739,7 +741,7 @@ log_level = 1
 # dlss_preset = default
 
 # RCAS sharpen strength after DLAA, 0..2 (phase 104: was 0..1; 0 = off: pass skipped). Above 1 RCAS pushes its change
-# further (AMD's own limit is 1); NIS stays at 1. Start state; Shift+F7 / Shift+F8 change it
+# further (AMD's own limit is 1); NIS gets half the value (2 = NIS maximum, 1.2 = NIS 0.6). Start state; Shift+F7 / Shift+F8 change it
 # live in 0.1 steps (v0.5.7: the sharpen texture always exists, ~120 MB per eye in VR; Shift+F12 saves)
 # sharpness = 0.4
 
@@ -807,6 +809,15 @@ log_level = 1
 # (IsHDR, the default); 0 = the float values are passed as plain 0..1 colour (no IsHDR). Only try 0 if the picture with
 # HDR on looks wrong (washed out / too dark / clipped highlights / flicker on bright areas). No effect without HDR.
 # dlss_hdr = 1
+
+# phase 125 (issue #42, not in the menu, Save does not write it): how NGX gets the exposure of the HDR DLAA units
+# (the before-tonemap picture of dlaa_pre_tonemap = 1, Windows HDR, HDR mirrors). 1 = the default since phase 125b: the mod
+# computes the exposure itself on the GPU every frame, for each HDR unit from its own picture (0.18 / log-average brightness,
+# smoothed) and hands it to NGX -- this keeps bright dashboard text bold at night with "Run DLAA earlier" on (NGX's own
+# auto-exposure made it ~28 % dimmer / thinner). 0 = NGX auto-exposes (AutoExposure, the old way). The 8-bit (after-tonemap) DLAA is not affected. key_dlss_exposure (Ctrl+Shift+F8) switches it
+# live (the HDR units are rebuilt: a short reset); while it is 1 the log shows "DLSS exposure (phase 125) eye N: xA now, avg ..."
+# every 600 frames per unit.
+# dlss_exposure = 1
 
 # v0.9.0 Sharper texture text (road signs, dashboard, GPS, truck decals): texture mip LOD bias. Negative = the game
 # samples sharper texture mips; DLAA / DLSS removes the extra shimmer that brings. Applied only to the 3-D world (and the
@@ -1053,6 +1064,9 @@ key_pole_aa = Ctrl+Shift+F4
 # phase 112: Picture preset recommended <-> off live (compare every fix at once; from custom: off, then back). High beep =
 # recommended, two high = custom, low = off; a short note on screen names the state. 112c: was key_picture_fixes (still read).
 key_picture_preset = Ctrl+Shift+F7
+# phase 125 (issue #42): DLSS exposure of the HDR DLAA units, the mod's own GPU value (dlss_exposure 1, default) <-> NGX auto (0).
+# High beep = the mod's value, low beep = NGX auto. Not saved; one log line per switch ("DLSS exposure (phase 125): hint ON ...").
+key_dlss_exposure = Ctrl+Shift+F8
 # v0.10.0 tuning menu: open / close, and (only while it is open) select a row up / down and change it left / right.
 # v0.10.2: the game sees no key / button at all while the menu is open; closed, they belong to the game. The menu's
 # Menu keys row binds these 5 by holding the new keys (docs/KEYS.md, "Bind a key in the menu").

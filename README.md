@@ -201,7 +201,7 @@ This is an unofficial fan project. It is not affiliated with, or endorsed by, SC
 Software or NVIDIA. Euro Truck Simulator 2 and American Truck Simulator are
 trademarks of SCS Software; DLSS and DLAA are trademarks of NVIDIA Corporation.
 
-> **Status (v0.17.0-rc2, pre-release).** This test build adds a choice of sharpener (RCAS or NIS), one-switch presets, Steady own shadow, more picture fixes (truck plates, far leaves, power lines) and a developer tool to find flicker.
+> **Status (v0.17.0-rc3, pre-release).** This test build fixes thin dashboard text at night with "Run DLAA earlier", the right screen without DLAA on some triple-screen setups, and road smear with moving parts off; NIS sharpening is gentler. It also has everything from rc2: a choice of sharpener (RCAS or NIS), one-switch presets, Steady own shadow, more picture fixes and a developer tool to find flicker.
 > The mod replaces the game's anti-aliasing with DLAA, or upscales with DLSS, on a flat screen and in VR,
 > and can blend with the game's own TAA. Thin edges stay steady inside and outside the processed area; mirrors, traffic,
 > wires and plates are handled. The tuning menu is in all 43 game languages (AI translations, best effort, fixes welcome:
@@ -1133,6 +1133,20 @@ Windows 11 Pro, 3840x2160 monitor; VR = Meta Quest 3 over Virtual Desktop (VDXR)
   view)?** Press `Alt+F5` (or set `mv_objects = 0` in `dlaa.ini`). That turns off
   the per-object motion and leaves the camera motion only.
   Then please send the log, see *Reporting a problem*.
+
+- **Dashboard screen text looks thin or dim at night with "Run DLAA earlier" on** (#42)? Should be fixed in v0.17.0-rc3
+  (test build): update, and report if you still see it. The mod now tells DLSS the real brightness of the picture
+  (`dlss_exposure = 1`, the default). `Ctrl+Shift+F8` switches back to the old way to compare.
+
+- **Triple screen: the right screen has no DLAA (jagged), left and centre are fine** (#41)? Should be fixed in
+  v0.17.0-rc3 (test build): update. Some view setups make the game draw one screen a few pixels narrower; the old log
+  showed `secondary G-buffer view ... ignored (smaller than the scene)`. That screen now gets its own DLAA.
+
+- **The road or grass smears when "Track moving parts" is off** (`mv_objects = 0`, #40)? Fixed in v0.17.0-rc3: update.
+  The camera motion was taken from your own truck (about 0 motion); it now comes from the whole scene.
+
+- **NIS sharpening looks blocky or too strong** (#34)? v0.17.0-rc3: NIS now gets half the sharpness value
+  (1.0 = NVIDIA's default strength, 2.0 = its maximum). Before, any value from 1 up was NIS at full strength.
 
 - **Number plates on trucks and trailers ghost or garble while you follow them?** Fixed in v0.17.0: update. Plates
   the game rebuilds each frame now take the motion of the vehicle they sit on, so they stay sharp while moving.

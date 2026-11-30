@@ -133,6 +133,9 @@ struct DepthTwin {
     struct PoolStats { int depthAlive, fwdAlive, idAlive, depthPooled, fwdPooled, idPooled; double mbAlive; uint64_t created, reused; };
     static PoolStats GetPoolStats();
     static void PoolShutdown();                 // device change: every pooled texture is released
+    // phase 121 (issue #41): true = two scene sizes are live (a multi-screen rig with a near-size screen): a pool entry of another
+    // size is skipped, not dropped (dropped only after many skips); false (default) = the behaviour above exactly
+    static void SetPoolMixedSizes(bool on);
 };
 
 class SceneDlaa {
@@ -267,7 +270,7 @@ public:
     static uint32_t DlssPresetFallbacks() { return DlaaProcessor::PresetFallbacks(); }
     // sharpness 0..2 (phase 104; was 0..1) (RCAS strength after NGX); 0 = pass skipped. v0.5.7: live (Shift+PageUp/PageDown); the
     // RCAS texture/shader always exist now, each eye re-uploads its constant buffer when the value changed.
-    // phase 104: 0..2 (was 0..1). RCAS: the lobe tops out at 1 (AMD's limit), above 1 the change is extrapolated; NIS holds 1.
+    // phase 104: 0..2 (was 0..1). RCAS: the lobe tops out at 1 (AMD's limit), above 1 the change is extrapolated; NIS gets half the value (phase 124: 2 = NIS maximum).
     static constexpr float kSharpMax = 2.0f;
     static void SetSharpness(float s) { s_sharpness = s < 0.0f ? 0.0f : (s > kSharpMax ? kSharpMax : s); }
     static float Sharpness() { return s_sharpness; }
