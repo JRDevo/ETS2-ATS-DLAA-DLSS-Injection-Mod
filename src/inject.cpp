@@ -12316,6 +12316,7 @@ VrsPred  g_vrsPred[8] = { { ~0ull, -1 }, { ~0ull, -1 }, { ~0ull, -1 }, { ~0ull, 
                           { ~0ull, -1 }, { ~0ull, -1 }, { ~0ull, -1 }, { ~0ull, -1 } };
 bool     g_vrsFirstLogged = false, g_vrsNoPsLogged = false;
 constexpr int      kVrsTrust = 4;                         // a learned key -> value must repeat this often in a row
+bool VrsEyeCentre(int eye, float* u, float* v);           // issue #44 (phase 127): + the OpenXR fov centre (after HmViewOfEye)
 constexpr uint64_t kVrsPairCalm = 600;                    // PAIR: passes since the last phase-parity correction
 // key -> value learned at the blits (render thread). RING: blit RT -> next blit RT; FWD: forward colour -> eye (as a pointer)
 struct VrsLearnt { void* key; void* val; int agree; };
@@ -12614,7 +12615,8 @@ void VrsOnBind(ID3D11DeviceContext* ctx, UINT n, ID3D11RenderTargetView* const* 
     if (disagree) { ++Vrs::GetStats().bindDisagree; return; }
     if (eye < 0) { ++Vrs::GetStats().bindNoEye; return; }
     float u = 0.5f, v = 0.5f;
-    if (!VrEyeCentre(eye, &u, &v)) { ++Vrs::GetStats().bindNoCentre; return; }   // the ring centre = the eye's own optical centre
+    if (!VrsEyeCentre(eye, &u, &v)) { ++Vrs::GetStats().bindNoCentre; return; }  // the ring centre = the eye's own optical centre
+                                                       // (issue #44: the OpenXR fov centre while DLAA has not measured it)
     const bool gaze = g_vrsEye != 0;                   // phase 59: + the gaze offset (one centre per eye pass), the eye's own mask
     float grow = 1.0f;
     if (gaze) {
@@ -12757,6 +12759,33 @@ int HmViewOfEye(int eye) {
         return geo;
     }
     return learned ? g_hm.eyeView[eye] : -1;
+}
+// Issue #44 (phase 127): the VRS ring centre of `eye`. The measured optical centre (VrEyeCentre: the DLAA projection verdicts,
+// else the menu preview's) when known; else the centre of the fov the game submitted for that eye's OpenXR view at its last
+// xrEndFrame. With Mode None / DLAA off no verdict ever runs (no candidate records), so foveated rendering never started:
+// every bind was "no optical centre yet" (Pimax 8K-X log: 4,494 per 10 s, 0 entered). The view is the learned one (hidden
+// mask blits, kVrsTrust in a row), else the fixed numbering of EyeOfXrView (eye 0 = the right eye = view 1).
+bool VrsEyeCentre(int eye, float* u, float* v) {
+    if (VrEyeCentre(eye, u, v)) return true;
+    if (eye < 0 || eye >= kMaxEyes || g_launchVr != 1) return false;
+    float sub[2][4];
+    if (!XrHook::SubmittedFov(sub)) return false;
+    const bool learned = g_hm.eyeView[eye] >= 0 && g_hm.eyeRun[eye] >= kVrsTrust;
+    const int view = learned ? g_hm.eyeView[eye] : (eye ^ 1);
+    if (view < 0 || view > 1) return false;
+    double fu = 0.5, fv = 0.5;
+    HmFovCentre(sub[view], &fu, &fv);
+    if (!std::isfinite(fu) || !std::isfinite(fv) || fu < 0.1 || fu > 0.9 || fv < 0.1 || fv > 0.9) return false;   // (Pimax wide fov: L-80 R+45 = 0.15)
+    *u = (float)fu; *v = (float)fv;
+    static bool s_logged[kMaxEyes] = {};
+    if (!s_logged[eye]) {
+        s_logged[eye] = true;
+        Log("VRS (issue #44): eye %d ring centre from the OpenXR fov of view %d (%s): uv=(%.3f, %.3f), fov L%+.1f R%+.1f U%+.1f "
+            "D%+.1f deg -- no measured optical centre yet (DLAA off / Mode None); a measured one replaces it when DLAA runs",
+            eye, view, learned ? "learned at the blits" : "eye 0 = view 1", fu, fv, sub[view][0] * 57.29578, sub[view][1] * 57.29578,
+            sub[view][2] * 57.29578, sub[view][3] * 57.29578);
+    }
+    return true;
 }
 // The eye blit of pass s (HandlePossibleBlit, VR): learn eye -> view from the swapchain image, check the masked pass's eye.
 void HmNoteBlit(uint64_t s, int eye, void* rt, uint32_t slice, uint32_t sceneClears) {
