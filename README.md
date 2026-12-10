@@ -201,7 +201,7 @@ This is an unofficial fan project. It is not affiliated with, or endorsed by, SC
 Software or NVIDIA. Euro Truck Simulator 2 and American Truck Simulator are
 trademarks of SCS Software; DLSS and DLAA are trademarks of NVIDIA Corporation.
 
-> **Status (v0.17.0-rc3, pre-release).** This test build fixes thin dashboard text at night with "Run DLAA earlier", the right screen without DLAA on some triple-screen setups, and road smear with moving parts off; NIS sharpening is gentler. It also has everything from rc2: a choice of sharpener (RCAS or NIS), one-switch presets, Steady own shadow, more picture fixes and a developer tool to find flicker.
+> **Status (v0.17.0-rc4, pre-release).** This test build makes VR foveated rendering work with Mode None (DLAA off) and makes the mod work with VectorXR frame generation on. It also has everything from rc3 (thin dashboard text at night, triple-screen right view, road smear with moving parts off, gentler NIS) and from rc2: a choice of sharpener (RCAS or NIS), one-switch presets, Steady own shadow, more picture fixes and a developer tool to find flicker.
 > The mod replaces the game's anti-aliasing with DLAA, or upscales with DLSS, on a flat screen and in VR,
 > and can blend with the game's own TAA. Thin edges stay steady inside and outside the processed area; mirrors, traffic,
 > wires and plates are handled. The tuning menu is in all 43 game languages (AI translations, best effort, fixes welcome:
@@ -394,7 +394,8 @@ own thread are not mistaken for the game's.
 
 Status: tested on a Quest 3 (Virtual Desktop): the game and the mod run with VectorXR's layer loaded. With VectorXR's frame
 generation on, the game itself runs at half the frame rate and VectorXR fills the rest, as SSW / ASW do: on that PC it was no
-gain. Report what you see with `log_level = 4`.
+gain. Since v0.17.0-rc4 the mod also works with VectorXR's frame generation ON (#43: before, the log said `no scene pass
+seen` and DLAA never ran). Report what you see with `log_level = 4`.
 
 </details>
 
@@ -1133,6 +1134,13 @@ Windows 11 Pro, 3840x2160 monitor; VR = Meta Quest 3 over Virtual Desktop (VDXR)
   view)?** Press `Alt+F5` (or set `mv_objects = 0` in `dlaa.ini`). That turns off
   the per-object motion and leaves the camera motion only.
   Then please send the log, see *Reporting a problem*.
+
+- **VR: foveated rendering does nothing with Mode None (DLAA off)** (#44, seen on a Pimax 8K-X)? Fixed in v0.17.0-rc4
+  (test build): update. The old log showed `0 scene binds entered` and `no optical centre yet`. The mod now takes the
+  centre of each eye from the headset when DLAA is off.
+
+- **VR with VectorXR frame generation on: no DLAA, log says `no scene pass seen`** (#43)? Fixed in v0.17.0-rc4 (test
+  build): update.
 
 - **Dashboard screen text looks thin or dim at night with "Run DLAA earlier" on** (#42)? Should be fixed in v0.17.0-rc3
   (test build): update, and report if you still see it. The mod now tells DLSS the real brightness of the picture
