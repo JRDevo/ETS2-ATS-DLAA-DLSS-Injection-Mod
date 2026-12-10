@@ -795,6 +795,7 @@
 // Findings that drive this: docs/CAPTURE_FINDINGS.md. Wiring: docs/DLAA_INTEGRATION.md.
 #include <windows.h>
 #include <d3d11_1.h>
+#include <d3d11_4.h>                                // phase 126: ID3D11Multithread
 #include <dxgi.h>
 #include <atomic>
 #include <cctype>
@@ -868,6 +869,84 @@
 #include "group_preset.h"                           // phase 112c: Recommended / Custom presets of a group's expert rows (both builds)
 
 namespace {
+
+// Phase 126 (issue #43, VectorXR Frame Generation): MULTITHREAD-PROTECTED CONTEXT ENTRIES. ID3D11Multithread::
+// SetMultithreadProtected(TRUE) switches the immediate context's vtable to LOCKING variants of every method: a <2> entry (device
+// lock + a call through an inner table, which for some methods reaches the plain <1> body we detour) and Amortized entries that d3d11
+// swaps in after a flush or a draw (device lock + the work inline: our plain detours never see it). VectorXR's Frame Generation bridge
+// turns protection on for the game's device: the draw hooks never fired (no scene pass, no DLAA; reproduced with a test host: every
+// draw / Map / copy / clear missed). Measured (scratch probe4): a throwaway protected device shows every variant d3d11 uses in three
+// states -- just protected, after Flush, after a draw -- 1..3 per method, none shared with a plain entry.
+//   * Each variant gets its OWN detour (MtThunk<hook, &oX, I>, I = the variant's index for that method) that runs the same hook with
+//     t_fwd = {&oX, the variant's trampoline}. The hook's call of the original goes through OC(X) = MtFwd: with t_fwd naming this
+//     method it calls the variant's trampoline (exactly the call the game made: lock, amortized work and all) with t_inFwd = &oX.
+//   * PlainThunk wraps every plain detour: entered with t_inFwd = &oX (the variant's inner call reaching the plain body) it passes
+//     straight to oX -- the hook body runs once per game call, never re-entered (a test without it overflowed the stack).
+//   * Any other OC(X) call (the mod's own) on a protected device takes the device lock around oX (ID3D11Multithread::Enter, the
+//     lock the variants take).
+// Until a variant was called once (g_mtSeen) OC(X) = oX and PlainThunk only tests that flag: other setups run as before.
+std::atomic<bool> g_mtSeen{false};                       // a locking variant was called (a multithread-protected device is live)
+std::atomic<uint64_t> g_mtCalls{0};                      // hook calls through a locking variant (the log's proof it is live)
+struct MtFwdState { const void* key = nullptr; void* tramp = nullptr; };
+thread_local MtFwdState t_fwd;                           // set by MtThunk for its hook: the method (&oX) + the variant's trampoline
+thread_local const void* t_inFwd = nullptr;              // &oX while that variant's trampoline runs (PlainThunk passes it through)
+struct MtLockCache { const void* ctx = nullptr; ID3D11Multithread* mt = nullptr; };
+thread_local MtLockCache t_mtLock;                       // the last context's lock interface (embedded in the context: no reference kept)
+inline ID3D11Multithread* MtLockFor(void* ctx) {
+    if (t_mtLock.ctx != ctx) {
+        ID3D11Multithread* mt = nullptr;
+        if (ctx && SUCCEEDED(static_cast<IUnknown*>(ctx)->QueryInterface(__uuidof(ID3D11Multithread), (void**)&mt)) && mt) {
+            if (!mt->GetMultithreadProtected()) { mt->Release(); mt = nullptr; }   // unprotected: no lock (as the plain entries)
+            else mt->Release();                          // part of the context object: valid while the context is (the call's target)
+        } else mt = nullptr;
+        t_mtLock.ctx = ctx;
+        t_mtLock.mt = mt;
+    }
+    return t_mtLock.mt;
+}
+template <class F, F* P> struct MtFwd;
+template <class R, class C, class... A, R (STDMETHODCALLTYPE** P)(C*, A...)>
+struct MtFwd<R (STDMETHODCALLTYPE*)(C*, A...), P> {
+    static R STDMETHODCALLTYPE Fn(C* ctx, A... a) {
+        if (t_fwd.key == static_cast<const void*>(P) && t_fwd.tramp) {
+            auto tr = reinterpret_cast<R (STDMETHODCALLTYPE*)(C*, A...)>(t_fwd.tramp);
+            struct In { const void* prev; ~In() { t_inFwd = prev; } } in{ t_inFwd };
+            t_inFwd = static_cast<const void*>(P);
+            return tr(ctx, a...);
+        }
+        ID3D11Multithread* mt = MtLockFor(ctx);
+        if (!mt) return (*P)(ctx, a...);
+        struct Lock { ID3D11Multithread* m; ~Lock() { m->Leave(); } } l{ mt };
+        mt->Enter();
+        return (*P)(ctx, a...);
+    }
+};
+#define OC(X) (g_mtSeen.load(std::memory_order_relaxed) ? &MtFwd<decltype(o##X), &o##X>::Fn : o##X)
+template <auto Hk, auto PO, int I> struct MtThunk;
+template <class R, class... A, R (STDMETHODCALLTYPE* Hk)(A...), auto PO, int I>
+struct MtThunk<Hk, PO, I> {
+    static inline void* tramp = nullptr;                 // this variant's MinHook trampoline
+    static R STDMETHODCALLTYPE Fn(A... a) {
+        if (g_mtCalls.fetch_add(1, std::memory_order_relaxed) == 0) {
+            g_mtSeen.store(true, std::memory_order_relaxed);
+            Log("multithread hooks (phase 126): first call through a locking variant (tid=%lu) -- the game's device is "
+                "multithread-protected (e.g. VectorXR Frame Generation); the hooks see its calls", GetCurrentThreadId());
+        }
+        struct Fwd { MtFwdState prev; ~Fwd() { t_fwd = prev; } } f{ t_fwd };
+        t_fwd.key = static_cast<const void*>(PO);
+        t_fwd.tramp = tramp;
+        return Hk(a...);
+    }
+};
+template <auto Hk, auto PO> struct PlainThunk;
+template <class R, class... A, R (STDMETHODCALLTYPE* Hk)(A...), auto PO>
+struct PlainThunk<Hk, PO> {
+    static R STDMETHODCALLTYPE Fn(A... a) {
+        if (g_mtSeen.load(std::memory_order_relaxed) && t_inFwd == static_cast<const void*>(PO)) return (*PO)(a...);
+        return Hk(a...);
+    }
+};
+#define PT(X) reinterpret_cast<void*>(&PlainThunk<&hk##X, &o##X>::Fn)
 
 typedef HRESULT (STDMETHODCALLTYPE* Present_t)(IDXGISwapChain*, UINT, UINT);
 Present_t             oPresent = nullptr;
@@ -2127,6 +2206,7 @@ bool CensusCaptureBusy(uint64_t n);
 extern int g_censusCfg;                         // (defined in census_run.h) the row's state = dlaa.ini census
 #endif
 #ifdef WITH_DLAA
+void MtCheckCtx(ID3D11DeviceContext* ctx);      // phase 126: an unknown locking variant in the game context (defined with InstallMtHooks)
 inline bool XrTurboEffective();                 // phase 56: defined with the Turbo mode code (phase 52), used by the VectorXR notice below
 #endif
 // The per-frame work (v0.8.1: was the body of hkPresent at depth 0). Normal mode: hkPresent, sc = the presenting
@@ -2140,6 +2220,9 @@ void PresentFrameWork(IDXGISwapChain* sc, uint64_t n, ID3D11DeviceContext* bctx,
     OtherMods::OnPresent();                     // phase 94: the other mods in the log (a few short runs, own threads)
     CensusOnPresent(sc, n);                     // phase 108: query results, dump read-backs, the census file every 60 s
     if (g_slOn) SlOnPresent(n);                 // phase 103: cascade binds per Present + the shadow lock lines (rate-limited)
+#endif
+#ifdef WITH_DLAA
+    if ((n & 63) == 0) MtCheckCtx(g_gameCtx.load(std::memory_order_acquire));   // phase 126 (one vtable read pass, only once a variant ran)
 #endif
     Ofxr::OnPresent(n);                         // v0.10.0 OFXR Bridge: layer-module rescan cadence + pass-through stats
     {   // phase 56: VectorXR found in the game -- say once what it means, and warn about the two settings that fight it
@@ -2494,7 +2577,7 @@ typedef void (STDMETHODCALLTYPE* RSSetScissorRects_t)(ID3D11DeviceContext*, UINT
 RSSetScissorRects_t  oRSSetScissorRects = nullptr;
 void STDMETHODCALLTYPE hkRSSetScissorRects(ID3D11DeviceContext* ctx, UINT n, const D3D11_RECT* r) {
     RsBump();                                            // phase 118: only the cache generation, any context / caller
-    oRSSetScissorRects(ctx, n, r);
+    OC(RSSetScissorRects)(ctx, n, r);
 }
 
 // Main scene depth (held ref, replaced when the game hands us a new one).
@@ -5072,24 +5155,24 @@ void TraceClearDsv(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* v, UINT fl,
 
 void STDMETHODCALLTYPE hkDispatch(ID3D11DeviceContext* ctx, UINT x, UINT y, UINT z) {
     CPU_HOOK(kHkDispatch);                                 // phase 31 CPU profiler (cpu_prof.h)
-    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(oDispatch(ctx, x, y, z)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
+    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(OC(Dispatch)(ctx, x, y, z)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
     TraceDispatch(ctx, x, y, z);
-    CPU_ORIG(oDispatch(ctx, x, y, z));
+    CPU_ORIG(OC(Dispatch)(ctx, x, y, z));
 }
 void STDMETHODCALLTYPE hkCopyResource(ID3D11DeviceContext* ctx, ID3D11Resource* dst, ID3D11Resource* src) {
     CPU_HOOK(kHkCopyRes);                                 // phase 31 CPU profiler (cpu_prof.h)
-    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(oCopyResource(ctx, dst, src)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
+    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(OC(CopyResource)(ctx, dst, src)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
     TraceCopyRes(ctx, dst, src);
 #ifdef WITH_DLAA
     if (g_menuLateN && !t_inDlaa && IsGameCtx(ctx))                                   // phase 16 VR late panel
         MenuLateOnRead(ctx, src, dst, "CopyResource", 0, _ReturnAddress(), MenuLateHow{});
 #endif
-    CPU_ORIG(oCopyResource(ctx, dst, src));
+    CPU_ORIG(OC(CopyResource)(ctx, dst, src));
 }
 void STDMETHODCALLTYPE hkCopySubresourceRegion(ID3D11DeviceContext* ctx, ID3D11Resource* dst, UINT dsub, UINT dx, UINT dy,
         UINT dz, ID3D11Resource* src, UINT ssub, const D3D11_BOX* box) {
     CPU_HOOK(kHkCopySub);                                 // phase 31 CPU profiler (cpu_prof.h)
-    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(oCopySubresourceRegion(ctx, dst, dsub, dx, dy, dz, src, ssub, box)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
+    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(OC(CopySubresourceRegion)(ctx, dst, dsub, dx, dy, dz, src, ssub, box)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
     TraceCopySub(ctx, "CopySubresourceRegion", dst, dsub, dx, dy, dz, src, ssub, box, 0, false);
 #ifdef WITH_DLAA
     if (g_menuLateN && !t_inDlaa && IsGameCtx(ctx)) {                                 // phase 16 (phase 20: the copied rect)
@@ -5097,12 +5180,12 @@ void STDMETHODCALLTYPE hkCopySubresourceRegion(ID3D11DeviceContext* ctx, ID3D11R
         MenuLateOnRead(ctx, src, dst, "CopySubresourceRegion", 0, _ReturnAddress(), h);
     }
 #endif
-    CPU_ORIG(oCopySubresourceRegion(ctx, dst, dsub, dx, dy, dz, src, ssub, box));
+    CPU_ORIG(OC(CopySubresourceRegion)(ctx, dst, dsub, dx, dy, dz, src, ssub, box));
 }
 void STDMETHODCALLTYPE hkCopySubresourceRegion1(ID3D11DeviceContext1* ctx, ID3D11Resource* dst, UINT dsub, UINT dx, UINT dy,
         UINT dz, ID3D11Resource* src, UINT ssub, const D3D11_BOX* box, UINT flags) {
     CPU_HOOK(kHkCopySub);                                 // phase 31 CPU profiler (cpu_prof.h)
-    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(oCopySubresourceRegion1(ctx, dst, dsub, dx, dy, dz, src, ssub, box, flags)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
+    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(OC(CopySubresourceRegion1)(ctx, dst, dsub, dx, dy, dz, src, ssub, box, flags)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
     TraceCopySub(ctx, "CopySubresourceRegion1", dst, dsub, dx, dy, dz, src, ssub, box, flags, true);
 #ifdef WITH_DLAA
     if (g_menuLateN && !t_inDlaa && IsGameCtx1(ctx)) {                                // phase 16 (phase 20: the copied rect)
@@ -5110,23 +5193,23 @@ void STDMETHODCALLTYPE hkCopySubresourceRegion1(ID3D11DeviceContext1* ctx, ID3D1
         MenuLateOnRead(ctx, src, dst, "CopySubresourceRegion1", 0, _ReturnAddress(), h);
     }
 #endif
-    CPU_ORIG(oCopySubresourceRegion1(ctx, dst, dsub, dx, dy, dz, src, ssub, box, flags));
+    CPU_ORIG(OC(CopySubresourceRegion1)(ctx, dst, dsub, dx, dy, dz, src, ssub, box, flags));
 }
 void STDMETHODCALLTYPE hkResolveSubresource(ID3D11DeviceContext* ctx, ID3D11Resource* dst, UINT dsub, ID3D11Resource* src,
         UINT ssub, DXGI_FORMAT f) {
     CPU_HOOK(kHkResolve);                                 // phase 31 CPU profiler (cpu_prof.h)
-    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(oResolveSubresource(ctx, dst, dsub, src, ssub, f)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
+    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(OC(ResolveSubresource)(ctx, dst, dsub, src, ssub, f)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
     TraceResolve(ctx, dst, dsub, src, ssub, f);
-    CPU_ORIG(oResolveSubresource(ctx, dst, dsub, src, ssub, f));
+    CPU_ORIG(OC(ResolveSubresource)(ctx, dst, dsub, src, ssub, f));
 }
 void STDMETHODCALLTYPE hkClearRTV(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* v, const FLOAT* c) {
     CPU_HOOK(kHkClearRtv);                                 // phase 31 CPU profiler (cpu_prof.h)
-    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(oClearRTV(ctx, v, c)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
+    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(OC(ClearRTV)(ctx, v, c)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
     TraceClearRtv(ctx, v, c);
 #ifdef WITH_DLAA
     if (g_gameTaa && v && !t_inDlaa && IsGameCtx(ctx)) TaaKeepRawOnBind(ctx, 1, &v);   // phase 82: a clear writes too
 #endif
-    CPU_ORIG(oClearRTV(ctx, v, c));
+    CPU_ORIG(OC(ClearRTV)(ctx, v, c));
 }
 #ifdef WITH_DLAA
 // ---- v0.7.8 profile / truck-preview screen DLAA (flat + VR) ----------------------------------------------------
@@ -8607,7 +8690,7 @@ void STDMETHODCALLTYPE hkClearDSV(ID3D11DeviceContext* ctx, ID3D11DepthStencilVi
     CPU_HOOK(kHkClearDsv);                                 // phase 31 CPU profiler (cpu_prof.h)
     TraceClearDsv(ctx, v, fl, d, s);
     // v0.6.2: only the game's render context is tracked; every other context passes straight through.
-    if (!IsGameCtx(ctx)) { CPU_ORIG(oClearDSV(ctx, v, fl, d, s)); return; }
+    if (!IsGameCtx(ctx)) { CPU_ORIG(OC(ClearDSV)(ctx, v, fl, d, s)); return; }
     bool sceneStart = false;                              // phase 40: this clear started a world pass on the scene depth
     if (v && !t_inDlaa && g_sceneDepth) {
 #ifdef WITH_DLAA
@@ -8620,7 +8703,7 @@ void STDMETHODCALLTYPE hkClearDSV(ID3D11DeviceContext* ctx, ID3D11DepthStencilVi
     // runs on the still intact depth, before the clear)
     if (v && !t_inDlaa && g_mirCur >= 0) MirOnClearDsv(ctx, v);
 #endif
-    CPU_ORIG(oClearDSV(ctx, v, fl, d, s));
+    CPU_ORIG(OC(ClearDSV)(ctx, v, fl, d, s));
 #ifdef WITH_DLAA
     if (g_xrHiddenMask && v && !t_inDlaa && g_vrMode) HmOnSceneClear(ctx, v, fl, d, sceneStart);   // phase 40 (VR only)
 #else
@@ -8707,12 +8790,12 @@ void STDMETHODCALLTYPE hkDiscardResource(ID3D11DeviceContext1* ctx, ID3D11Resour
     if (g_mirCur >= 0 && IsGameCtx1(ctx)) MirOnDiscard(ctx, res);       // v0.10.0 phase 2: a mirror view ends (its DLAA)
 #endif
     TraceDiscard(ctx, "DiscardResource", res, nullptr, scene, snapped);
-    CPU_ORIG(oDiscardResource(ctx, res));
+    CPU_ORIG(OC(DiscardResource)(ctx, res));
 }
 void STDMETHODCALLTYPE hkDiscardView(ID3D11DeviceContext1* ctx, ID3D11View* view) {
     CPU_HOOK(kHkDiscard);                                 // phase 31 CPU profiler (cpu_prof.h)
     const bool game = IsGameCtx1(ctx);
-    if (!game && !TraceOn()) { CPU_ORIG(oDiscardView(ctx, view)); return; }
+    if (!game && !TraceOn()) { CPU_ORIG(OC(DiscardView)(ctx, view)); return; }
     ID3D11Resource* r = nullptr;
     if (view) view->GetResource(&r);
     bool snapped = false;
@@ -8723,12 +8806,12 @@ void STDMETHODCALLTYPE hkDiscardView(ID3D11DeviceContext1* ctx, ID3D11View* view
 #endif
     TraceDiscard(ctx, "DiscardView", r, view, scene, snapped);
     if (r) r->Release();
-    CPU_ORIG(oDiscardView(ctx, view));
+    CPU_ORIG(OC(DiscardView)(ctx, view));
 }
 void STDMETHODCALLTYPE hkDiscardView1(ID3D11DeviceContext1* ctx, ID3D11View* view, const D3D11_RECT* rects, UINT n) {
     CPU_HOOK(kHkDiscard);                                 // phase 31 CPU profiler (cpu_prof.h)
     const bool game = IsGameCtx1(ctx);
-    if (!game && !TraceOn()) { CPU_ORIG(oDiscardView1(ctx, view, rects, n)); return; }
+    if (!game && !TraceOn()) { CPU_ORIG(OC(DiscardView1)(ctx, view, rects, n)); return; }
     ID3D11Resource* r = nullptr;
     if (view) view->GetResource(&r);
     bool snapped = false;
@@ -8739,7 +8822,7 @@ void STDMETHODCALLTYPE hkDiscardView1(ID3D11DeviceContext1* ctx, ID3D11View* vie
 #endif
     TraceDiscard(ctx, "DiscardView1", r, view, scene, snapped);
     if (r) r->Release();
-    CPU_ORIG(oDiscardView1(ctx, view, rects, n));
+    CPU_ORIG(OC(DiscardView1)(ctx, view, rects, n));
 }
 
 // Ends the trace: flush the aggregate, write the file (outside the lock).
@@ -9326,9 +9409,9 @@ void ReconcileViewports(ID3D11DeviceContext* ctx, bool gameJustSet) {
         v[0].TopLeftX += ux;
         v[0].TopLeftY += uy;
         if (over) { v[0].Width += 1.0f; v[0].Height += 1.0f; }
-        oRSSetViewports(ctx, g_gameVpN, v);
+        OC(RSSetViewports)(ctx, g_gameVpN, v);
     } else {
-        oRSSetViewports(ctx, g_gameVpN, g_gameVp);
+        OC(RSSetViewports)(ctx, g_gameVpN, g_gameVp);
     }
     RsBump();                                            // phase 118: the viewport cache (direct trampoline call)
     g_vpShifted = shift; g_vpShiftX = ux; g_vpShiftY = uy; g_vpOver = over;
@@ -9416,7 +9499,7 @@ template <class F> int VpEdgeFill(ID3D11DeviceContext* ctx, F&& redraw) {
     if (ns) ctx->RSGetScissorRects(&ns, sc);
     ID3D11RasterizerState* twin = gameScissor ? nullptr : LightFsScissorRs(ctx, rs);
     if (gameScissor || twin) {
-        oRSSetViewports(ctx, g_gameVpN, g_gameVp);         // the game's own viewport (= what an unshifted Draw rasterises)
+        OC(RSSetViewports)(ctx, g_gameVpN, g_gameVp);         // the game's own viewport (= what an unshifted Draw rasterises)
         RsBump();                                          // phase 118
         g_vpShifted = false; g_vpOver = false;
         if (twin) ctx->RSSetState(twin);
@@ -9436,24 +9519,24 @@ template <class F> int VpEdgeFill(ID3D11DeviceContext* ctx, F&& redraw) {
     return drawn;
 }
 void LightFsEdgeFill(ID3D11DeviceContext* ctx, UINT vertexCount, UINT startVertex) {
-    g_cLightFsEdge += (uint64_t)VpEdgeFill(ctx, [&] { oDraw(ctx, vertexCount, startVertex); });
+    g_cLightFsEdge += (uint64_t)VpEdgeFill(ctx, [&] { OC(Draw)(ctx, vertexCount, startVertex); });
 }
 
 void STDMETHODCALLTYPE hkRSSetViewports(ID3D11DeviceContext* ctx, UINT n, const D3D11_VIEWPORT* vps) {
     CPU_HOOK_COUNT(kHkRSSetVp);                                 // phase 31 CPU profiler (cpu_prof.h)
     RsBump();                                            // phase 118: the viewport cache (every caller, every context)
-    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(oRSSetViewports(ctx, n, vps)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
+    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(OC(RSSetViewports)(ctx, n, vps)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
     TraceVp(ctx, n, vps);
     if (!IsGameCtx(ctx)) {                         // v0.6.2: other contexts never touch g_gameVp / ReconcileViewports
         CountForeign(ctx);
-        CPU_ORIG(oRSSetViewports(ctx, n, vps));
+        CPU_ORIG(OC(RSSetViewports)(ctx, n, vps));
         return;
     }
     // v0.8.1: 0 viewports on the game context. The v0.8.1 test logs show the D3D11 runtime issues it inside Present
     // (caller d3d11.dll, also on the layer's thread at shutdown): counted + its caller logged once, NEVER a frame boundary.
     if (n == 0 && !t_inDlaa) OnFrameStartMarker(ctx, _ReturnAddress());
     if (t_inDlaa || !vps || n == 0) {
-        CPU_ORIG(oRSSetViewports(ctx, n, vps));
+        CPU_ORIG(OC(RSSetViewports)(ctx, n, vps));
         return;
     }
     CountGameOtherThread();                        // v0.6.2 flight recorder
@@ -9915,7 +9998,7 @@ void LodEnter(ID3D11DeviceContext* ctx, uint8_t set) {
         LodSlotMasks(i);
         if (bind[i] != cur[i]) { if (lo < 0) lo = (int)i; hi = (int)i; ++g_lodSubst; }
     }
-    if (lo >= 0) { oPSSetSamplers(ctx, (UINT)lo, (UINT)(hi - lo + 1), bind + lo); ShNotePsSmp(ctx, (UINT)lo, (UINT)(hi - lo + 1), bind + lo); }
+    if (lo >= 0) { OC(PSSetSamplers)(ctx, (UINT)lo, (UINT)(hi - lo + 1), bind + lo); ShNotePsSmp(ctx, (UINT)lo, (UINT)(hi - lo + 1), bind + lo); }
     for (ID3D11SamplerState* s : cur) if (s) s->Release();   // PSGetSamplers refs (bound ones stay referenced by the runtime)
     g_lodSet = set;
     ++g_lodEnters;
@@ -9932,7 +10015,7 @@ void LodLeave(ID3D11DeviceContext* ctx) {
     unsigned long lo = 0, hi = 0;
     _BitScanForward(&lo, m);
     _BitScanReverse(&hi, m);
-    oPSSetSamplers(ctx, (UINT)lo, (UINT)(hi - lo + 1), g_lodShadow + lo);
+    OC(PSSetSamplers)(ctx, (UINT)lo, (UINT)(hi - lo + 1), g_lodShadow + lo);
     ShNotePsSmp(ctx, (UINT)lo, (UINT)(hi - lo + 1), g_lodShadow + lo);   // phase 93
 }
 // phase 11, scene state: bind another set (one PSSetSamplers over the slots where the bound set and the new one differ,
@@ -9954,7 +10037,7 @@ void LodBindSet(ID3D11DeviceContext* ctx, uint8_t set) {
     unsigned long lo = 0, hi = 0;
     _BitScanForward(&lo, diff);
     _BitScanReverse(&hi, diff);
-    oPSSetSamplers(ctx, (UINT)lo, (UINT)(hi - lo + 1), to + lo);
+    OC(PSSetSamplers)(ctx, (UINT)lo, (UINT)(hi - lo + 1), to + lo);
     ShNotePsSmp(ctx, (UINT)lo, (UINT)(hi - lo + 1), to + lo);   // phase 93
     ++g_lodSwaps;
 }
@@ -10385,7 +10468,7 @@ void STDMETHODCALLTYPE hkPSSetSamplers(ID3D11DeviceContext* ctx, UINT start, UIN
     CPU_HOOK_COUNT(kHkPSSetSamplers);                                 // phase 31 CPU profiler (cpu_prof.h)
     if (!g_lodInScene.load(std::memory_order_relaxed) || !IsGameCtx(ctx) || t_inDlaa || !pp || start >= kLodSlots ||
         num == 0 || num > kLodSlots - start) {
-        CPU_ORIG(oPSSetSamplers(ctx, start, num, pp));
+        CPU_ORIG(OC(PSSetSamplers)(ctx, start, num, pp));
         ShNotePsSmp(ctx, start, num, pp);                // phase 93: the DidShadow PS / OM bank
         return;
     }
@@ -10408,7 +10491,7 @@ void STDMETHODCALLTYPE hkPSSetSamplers(ID3D11DeviceContext* ctx, UINT start, UIN
         bind[k] = b;
         if (b != s) { changed = true; ++g_lodSubst; }
     }
-    CPU_ORIG(oPSSetSamplers(ctx, start, num, changed ? bind : pp));
+    CPU_ORIG(OC(PSSetSamplers)(ctx, start, num, changed ? bind : pp));
     ShNotePsSmp(ctx, start, num, changed ? bind : pp);   // phase 93: the samplers actually bound (the LOD twins)
 }
 
@@ -10416,7 +10499,7 @@ void STDMETHODCALLTYPE hkPSSetSamplers(ID3D11DeviceContext* ctx, UINT start, UIN
 void STDMETHODCALLTYPE hkOMSetBlendState(ID3D11DeviceContext* ctx, ID3D11BlendState* bs, const FLOAT f[4], UINT mask) {
     CPU_HOOK_COUNT(kHkOMSetBlend);                                 // phase 31 CPU profiler (cpu_prof.h)
     if (!t_inDlaa && IsGameCtx(ctx)) g_lodBlendCur = bs;
-    CPU_ORIG(oOMSetBlendState(ctx, bs, f, mask));
+    CPU_ORIG(OC(OMSetBlendState)(ctx, bs, f, mask));
 #ifdef WITH_DLAA
     DidShadow::NoteBs(ctx, bs);                          // phase 93: the DidShadow PS / OM bank (any caller, as the IA / VS hooks)
 #endif
@@ -10433,7 +10516,7 @@ void STDMETHODCALLTYPE hkPSSetShader(ID3D11DeviceContext* ctx, ID3D11PixelShader
         DrawIdRecord::NoteGamePs(ps);                    // v0.10.0 phase 21: every recorded draw keeps its PS (dump / probe)
 #endif
     }
-    CPU_ORIG(oPSSetShader(ctx, ps, ci, n));
+    CPU_ORIG(OC(PSSetShader)(ctx, ps, ci, n));
 #ifdef WITH_DLAA
     DidShadow::NotePs(ctx, ps);                          // phase 93: the DidShadow PS / OM bank
 #endif
@@ -11819,7 +11902,7 @@ int LateStart(ID3D11DeviceContext* ctx, ID3D11Resource* r, const D3D11_TEXTURE2D
                                           "created (hr=0x%lx) -- that texture keeps the game's mips", d.Width, d.Height, (unsigned long)hr);
         return Census::kCutUnknown;
     }
-    if (oCopyResource) oCopyResource(ctx, stg, r);      // the trampoline: the mod's own copy, not the game's (no trace / late panel)
+    if (oCopyResource) OC(CopyResource)(ctx, stg, r);      // the trampoline: the mod's own copy, not the game's (no trace / late panel)
     else ctx->CopyResource(stg, r);
     r->AddRef();
     LateJob j;
@@ -11911,10 +11994,10 @@ void LatePoll(ID3D11DeviceContext* ctx) {
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     auto map = [ctx](ID3D11Resource* r, UINT sub, D3D11_MAPPED_SUBRESOURCE* m) {
-        return oMap ? oMap(ctx, r, sub, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, m)
+        return oMap ? OC(Map)(ctx, r, sub, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, m)
                     : ctx->Map(r, sub, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, m);
     };
-    auto unmap = [ctx](ID3D11Resource* r, UINT sub) { if (oUnmap) oUnmap(ctx, r, sub); else ctx->Unmap(r, sub); };
+    auto unmap = [ctx](ID3D11Resource* r, UINT sub) { if (oUnmap) OC(Unmap)(ctx, r, sub); else ctx->Unmap(r, sub); };
     auto drop = [](size_t i) {
         g_late[i].stg->Release();
         g_late[i].res->Release();
@@ -12138,33 +12221,33 @@ void STDMETHODCALLTYPE hkUpdateSubresource1(ID3D11DeviceContext1* c, ID3D11Resou
                                             const void* src, UINT rp, UINT dp, UINT fl) {
     if (g_gameTaa && !t_inDlaa) TaaCbOnUpdate(dst, box, src);   // phase 82
     if (CutoutWants(dst) && !Cutout::t_cutoutIn && !t_inDlaa) {   // phase 112r: the cheap type test first (no TLS for buffers)
-        if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); oUpdateSubresource1(c, dst, sub, box, src, rp, dp, fl); return; }
+        if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); OC(UpdateSubresource1)(c, dst, sub, box, src, rp, dp, fl); return; }
         std::vector<uint8_t> scratch;
         Cutout::t_cutoutIn = true;
         const void* s = src;
         try { s = Cutout::OnUpload(dst, sub, box, src, rp, scratch); }   // audit: no exception (bad_alloc) into the game
         catch (...) { s = src; }
-        oUpdateSubresource1(c, dst, sub, box, s, rp, dp, fl);
+        OC(UpdateSubresource1)(c, dst, sub, box, s, rp, dp, fl);
         Cutout::t_cutoutIn = false;
         return;
     }
-    oUpdateSubresource1(c, dst, sub, box, src, rp, dp, fl);
+    OC(UpdateSubresource1)(c, dst, sub, box, src, rp, dp, fl);
 }
 void STDMETHODCALLTYPE hkUpdateSubresource(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT sub, const D3D11_BOX* box,
                                            const void* src, UINT rp, UINT dp) {
     if (g_gameTaa && !t_inDlaa) TaaCbOnUpdate(dst, box, src);   // phase 82
     if (CutoutWants(dst) && !Cutout::t_cutoutIn && !t_inDlaa) {   // phase 112r: the cheap type test first (no TLS for buffers)
-        if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); oUpdateSubresource(c, dst, sub, box, src, rp, dp); return; }
+        if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); OC(UpdateSubresource)(c, dst, sub, box, src, rp, dp); return; }
         std::vector<uint8_t> scratch;
         Cutout::t_cutoutIn = true;
         const void* s = src;
         try { s = Cutout::OnUpload(dst, sub, box, src, rp, scratch); }   // audit: no exception (bad_alloc) into the game
         catch (...) { s = src; }
-        oUpdateSubresource(c, dst, sub, box, s, rp, dp);
+        OC(UpdateSubresource)(c, dst, sub, box, s, rp, dp);
         Cutout::t_cutoutIn = false;
         return;
     }
-    oUpdateSubresource(c, dst, sub, box, src, rp, dp);
+    OC(UpdateSubresource)(c, dst, sub, box, src, rp, dp);
 }
 
 // ---- phase 112: PICTURE FIXES (src/pic_fixes.h) -- the switches of the fixes in the preset, read / set as one Set -------------------
@@ -13210,16 +13293,16 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT n,
                                             ID3D11RenderTargetView* const* rtvs,
                                             ID3D11DepthStencilView* dsv) {
     CPU_HOOK(kHkOMSetRT);                                 // phase 31 CPU profiler (cpu_prof.h)
-    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(oOMSetRenderTargets(ctx, n, rtvs, dsv)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
+    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(OC(OMSetRenderTargets)(ctx, n, rtvs, dsv)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
     TraceOM(ctx, n, rtvs, dsv);
     if (!IsGameCtx(ctx)) {                         // v0.6.2: other contexts never touch g_gbufPass / g_jitterPass
         MaybeEarlyPrewarm(ctx, _ReturnAddress());   // v0.8.1: NGX pre-warm on the game's thread before the adoption
         NoteForeignOM(ctx, n, rtvs, dsv);
-        CPU_ORIG(oOMSetRenderTargets(ctx, n, rtvs, dsv));
+        CPU_ORIG(OC(OMSetRenderTargets)(ctx, n, rtvs, dsv));
         return;
     }
     if (t_inDlaa) {
-        CPU_ORIG(oOMSetRenderTargets(ctx, n, rtvs, dsv));
+        CPU_ORIG(OC(OMSetRenderTargets)(ctx, n, rtvs, dsv));
         return;
     }
     g_omColorless = !(n && rtvs && rtvs[0]) && dsv;      // phase 112r: a depth-only bind (shadow cascades) -- Cutout::OnDraw skips it
@@ -13313,7 +13396,7 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT n,
 #else
     (void)bindDepth;
 #endif
-    CPU_ORIG(oOMSetRenderTargets(ctx, n, rtvs, dsv));
+    CPU_ORIG(OC(OMSetRenderTargets)(ctx, n, rtvs, dsv));
     g_jitterPass = pass;
     // phase 55: the LIGHTING bind (2 RTVs + the scene depth; or the open jittered mirror view's, MirOnBind above) -- never jittered
     // as a whole, only its qualifying mesh redraws get the G-buffer's shift, per draw (LightRedrawOnDraw). Every bind starts
@@ -16788,7 +16871,7 @@ bool TaaReissueTonemap(ID3D11DeviceContext* ctx, PassSlot& slot, const D3D11_TEX
     }
     ctx->OMSetRenderTargets(1, &ours, dsv);
     ctx->PSSetShaderResources(0, 1, &raw);
-    oDraw(ctx, verts, g_blitStartVertex);
+    OC(Draw)(ctx, verts, g_blitStartVertex);
     ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rts, dsv);
     ctx->PSSetShaderResources(0, 1, &s0);
     if (scissor) {
@@ -16856,7 +16939,7 @@ void TaaPostAfterDraw(ID3D11DeviceContext* ctx, int kind, UINT a, UINT b, INT c)
         t_inDlaa = true;                                 // (the mod's own binds: never the game-bind path of the hooks)
         ctx->OMSetRenderTargets(1, &rt, dsv);
         if (swapped) { ctx->PSSetShaderResources(0, 16, sub); ++g_taaPostSrvSwaps; }
-        if (kind == 0) oDraw(ctx, a, b); else oDrawIndexed(ctx, a, b, c);
+        if (kind == 0) OC(Draw)(ctx, a, b); else OC(DrawIndexed)(ctx, a, b, c);
         ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rts, dsv);
         if (swapped) ctx->PSSetShaderResources(0, 16, srv);
         t_inDlaa = false;
@@ -18169,7 +18252,7 @@ bool PreviewComposite(ID3D11DeviceContext* ctx) {
 // v0.7.0: in upscale mode the DLSS result is drawn into the blit RT right AFTER the game's blit Draw.
 void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT vertexCount, UINT startVertex) {
     CPU_HOOK(kHkDraw);                                 // phase 31 CPU profiler (cpu_prof.h)
-    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(oDraw(ctx, vertexCount, startVertex)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
+    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(OC(Draw)(ctx, vertexCount, startVertex)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
     TraceDraw(ctx, vertexCount, startVertex);
     if (!IsGameCtx(ctx)) {                         // v0.6.2: other contexts are counted / sanity-logged only
         NoteForeignDraw(ctx, vertexCount);
@@ -18177,7 +18260,7 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT vertexCount, UINT s
         if (vertexCount <= 6 && g_menuLateForeignOn.load(std::memory_order_relaxed))   // v0.10.0 phase 20: log / count only
             MenuLateOnForeignDraw(ctx, "Draw", vertexCount, _ReturnAddress());
 #endif
-        CPU_ORIG(oDraw(ctx, vertexCount, startVertex));
+        CPU_ORIG(OC(Draw)(ctx, vertexCount, startVertex));
         return;
     }
     CountGameDraw(t_inDlaa, ctx, vertexCount, false);   // v0.8.1: frame-end rule + present-layer bookkeeping
@@ -18244,7 +18327,7 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT vertexCount, UINT s
     const bool fsUnshift = !t_inDlaa && g_vpShifted && (g_jitterPass || g_mirJit) && !g_previewPass && vertexCount <= 4 &&
                            g_gameVpN > 0 && g_gameVp[0].MinDepth == 0.0f && g_gameVp[0].MaxDepth == 1.0f;
     if (fsUnshift) {
-        oRSSetViewports(ctx, g_gameVpN, g_gameVp);
+        OC(RSSetViewports)(ctx, g_gameVpN, g_gameVp);
         RsBump();                                          // phase 118
         if (g_cFsUnshift++ == 0)
             Log("jitter (v0.10.0 phase 25): full-screen draw (verts=%u, viewport depth 0..1) inside a jittered %s pass issued with the "
@@ -18258,7 +18341,7 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT vertexCount, UINT s
     if (g_slVsCascade && !t_inDlaa) SlOnFwdDraw(ctx);     // phase 103: a forward cascade reader: its cb0 block to the set's shift
     if (g_slOn && g_lightBind == 1 && vertexCount == 3 && !t_inDlaa) SlOnLightDraw(ctx);   // phase 103: the sun light read a patched block?
 #endif
-    CPU_ORIG(oDraw(ctx, vertexCount, startVertex));
+    CPU_ORIG(OC(Draw)(ctx, vertexCount, startVertex));
 #ifdef WITH_DLAA
     if (g_slRestoreBuf) SlAfterLightDraw(ctx);            // phase 103 plan B: the game's own PS cb0 back right after the sun light
 #endif
@@ -18463,8 +18546,8 @@ void OnPresentBoundary(uint64_t n) {
             s_warnedNoPass = true;
             LogWarn("WARNING: no scene pass seen after %llu Presents / ~30 s -- the 3D scene render has not been "
                 "recognised. Likely still in the menu / a loading screen (load a save and drive), or an unsupported "
-                "game version / render path, or another injector or driver layer owns the device.%s",
-                (unsigned long long)n,
+                "game version / render path, or another injector or driver layer owns the device. [calls through locking entries: %llu]%s",
+                (unsigned long long)n, (unsigned long long)g_mtCalls.load(std::memory_order_relaxed),
                 (g_plSuspect.load(std::memory_order_relaxed) && !g_plActive.load(std::memory_order_relaxed))   // v0.8.1
                     ? " The Presents come through a present layer and no foreign scene render was adopted yet (see the "
                       "'present layer' / 'G-buffer bind on a non-game context' lines; none = no 3D scene rendered yet)."
@@ -18786,12 +18869,12 @@ void ObjBindForGame(ID3D11DeviceContext* ctx) {
     g_objCur = e;
     if (e && e->gbuf == kObjDssConflict) {
         ObjDisable(ctx, "the game binds a depth-stencil state in the G-buffer pass that cannot carry object ids", e);
-        oOMSetDepthStencilState(ctx, g_objGameDss, g_objGameRef);
+        OC(OMSetDepthStencilState)(ctx, g_objGameDss, g_objGameRef);
         DidShadow::NoteDss(ctx, g_objGameDss);           // phase 93 (every trampoline call reports what it bound)
         return;
     }
-    if (e && e->twin) { oOMSetDepthStencilState(ctx, e->twin, ObjStaticRef()); DidShadow::NoteDss(ctx, e->twin); ++g_objTwinBinds; }
-    else { oOMSetDepthStencilState(ctx, g_objGameDss, g_objGameRef); DidShadow::NoteDss(ctx, g_objGameDss); }
+    if (e && e->twin) { OC(OMSetDepthStencilState)(ctx, e->twin, ObjStaticRef()); DidShadow::NoteDss(ctx, e->twin); ++g_objTwinBinds; }
+    else { OC(OMSetDepthStencilState)(ctx, g_objGameDss, g_objGameRef); DidShadow::NoteDss(ctx, g_objGameDss); }
 }
 
 void ObjEnter(ID3D11DeviceContext* ctx) {
@@ -18807,7 +18890,7 @@ void ObjEnter(ID3D11DeviceContext* ctx) {
 void ObjLeave(ID3D11DeviceContext* ctx) {
     g_objInScene = false;
     g_objCur = nullptr;
-    oOMSetDepthStencilState(ctx, g_objGameDss, g_objGameRef);   // exactly what the engine believes is bound
+    OC(OMSetDepthStencilState)(ctx, g_objGameDss, g_objGameRef);   // exactly what the engine believes is bound
     DidShadow::NoteDss(ctx, g_objGameDss);                // phase 93
     if (g_passSeq) {
         ObjRecord& rec = g_objRing[SlotOf(g_passSeq - 1)];
@@ -18996,10 +19079,10 @@ void LightRedrawStatsLog(uint64_t blit, uint64_t blitsInWindow) {
 
 void STDMETHODCALLTYPE hkOMSetDepthStencilState(ID3D11DeviceContext* ctx, ID3D11DepthStencilState* dss, UINT ref) {
     CPU_HOOK_COUNT(kHkOMSetDss);                                 // phase 31 CPU profiler (cpu_prof.h)
-    if (t_inDlaa || !IsGameCtx(ctx)) { CPU_ORIG(oOMSetDepthStencilState(ctx, dss, ref)); DidShadow::NoteDss(ctx, dss); return; }   // phase 93
+    if (t_inDlaa || !IsGameCtx(ctx)) { CPU_ORIG(OC(OMSetDepthStencilState)(ctx, dss, ref)); DidShadow::NoteDss(ctx, dss); return; }   // phase 93
     g_objGameDss = dss; g_objGameRef = ref; g_objGameKnown = true;
     if (g_objInScene) { ObjBindForGame(ctx); return; }   // (phase 93: it notes the state it binds)
-    CPU_ORIG(oOMSetDepthStencilState(ctx, dss, ref));
+    CPU_ORIG(OC(OMSetDepthStencilState)(ctx, dss, ref));
     DidShadow::NoteDss(ctx, dss);                         // phase 93: right after the call (the helpers below may bind more)
     if (g_lightRedrawShift) LightRedrawOnDss(ctx, dss);   // phase 55: a non-qualifying state ends the redraw run here
     if (g_objSceneDsv && g_objOn) ObjWatch(ctx);
@@ -19371,7 +19454,7 @@ int SlApplyRange(ID3D11DeviceContext* ctx, ID3D11Buffer* buf, uint32_t lo, uint3
     if (!oMap || !oUnmap || nRows > 96u) return kApNone;
     D3D11_MAPPED_SUBRESOURCE m{};
     g_slDumpOk = false;
-    g_slMapHr = oMap(ctx, buf, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m);
+    g_slMapHr = OC(Map)(ctx, buf, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m);
     if (FAILED(g_slMapHr) || !m.pData) return kApMapFail;
     alignas(16) float rows[4 * 96];
     unsigned char* base = static_cast<unsigned char*>(m.pData);
@@ -19417,7 +19500,7 @@ int SlApplyRange(ID3D11DeviceContext* ctx, ID3D11Buffer* buf, uint32_t lo, uint3
             SlStaleNote(SlFindRing(buf), off, h);
         }
     }
-    oUnmap(ctx, buf, 0);
+    OC(Unmap)(ctx, buf, 0);
     return nh ? res : kApNone;
 }
 
@@ -19763,8 +19846,8 @@ bool SlBindCopy(ID3D11DeviceContext* ctx, const float* rows, ID3D11Buffer* gameB
     }
     D3D11_MAPPED_SUBRESOURCE m{};
     t_inDlaa.Quiet(true);                                 // (our own work: no hook bookkeeping, VRS untouched)
-    const bool ok = SUCCEEDED(oMap(ctx, g_slCopyCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData;   // a fresh copy per draw
-    if (ok) { memcpy(m.pData, w, sizeof(w)); oUnmap(ctx, g_slCopyCb, 0); }
+    const bool ok = SUCCEEDED(OC(Map)(ctx, g_slCopyCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData;   // a fresh copy per draw
+    if (ok) { memcpy(m.pData, w, sizeof(w)); OC(Unmap)(ctx, g_slCopyCb, 0); }
     t_inDlaa.Quiet(false);
     if (!ok) return false;
     ID3D11DeviceContext1* c1 = nullptr;
@@ -20408,7 +20491,7 @@ HRESULT STDMETHODCALLTYPE hkMap(ID3D11DeviceContext* ctx, ID3D11Resource* r, UIN
     // v0.10.0 phase 2: the same for the open mirror view's own draw record (independent of the main pass FIFO)
     if (type == D3D11_MAP_WRITE_DISCARD && r && g_mirCur >= 0 && !t_inDlaa && IsGameCtx(ctx)) MirOnDiscardMap(ctx, r);
     HRESULT hr;
-    CPU_ORIG(hr = oMap(ctx, r, sub, type, flags, out));
+    CPU_ORIG(hr = OC(Map)(ctx, r, sub, type, flags, out));
     // phase 82: a buffer a TAA resolve has read -- its bytes around the resolve's offset are copied at the Unmap (GameTaa::CbShadow)
     if (g_gameTaa && r && !t_inDlaa && SUCCEEDED(hr) && out && out->pData &&
         (type == D3D11_MAP_WRITE_DISCARD || type == D3D11_MAP_WRITE_NO_OVERWRITE)) {
@@ -20454,7 +20537,7 @@ void STDMETHODCALLTYPE hkUnmap(ID3D11DeviceContext* ctx, ID3D11Resource* r, UINT
         if (g_taaCb.OnUnmap(r, TaaCopyWc)) ++g_taaCbCopies[g_taaCbKind & 3];
     }
     if (g_slOn && r && !t_inDlaa) SlOnUnmap(r);          // phase 103: the cascade readers found + patched BEFORE the game's Unmap
-    oUnmap(ctx, r, sub);
+    OC(Unmap)(ctx, r, sub);
 }
 
 // v0.9.0 r3: ring statistics of a finished pass record (ObjOnPassStart, after its last flush). The first multi-ring passes
@@ -21041,7 +21124,7 @@ void FwdNoteMvp(ID3D11DeviceContext* ctx, uint64_t id, UINT indexCount, ID3D11De
         }
         if (S.stage) {
             const D3D11_BOX box{ off, 0, 0, off + 64u, 1, 1 };
-            oCopySubresourceRegion(ctx, S.stage, 0, (UINT)S.n * 64u, 0, 0, cb, 0, &box);   // the hook is bypassed
+            OC(CopySubresourceRegion)(ctx, S.stage, 0, (UINT)S.n * 64u, 0, 0, cb, 0, &box);   // the hook is bypassed
             FwdRbEnt& E = S.e[S.n++];
             E.id = id; E.ic = indexCount;
             E.vpMin = g_gameVpN ? g_gameVp[0].MinDepth : 0.0f; E.vpMax = g_gameVpN ? g_gameVp[0].MaxDepth : 0.0f;
@@ -21071,7 +21154,7 @@ void FwdRbStep(ID3D11DeviceContext* ctx) {
     for (FwdRbSlot& S : g_fwdRbs) {
         if (!S.pending || !S.stage || !ctx) continue;
         D3D11_MAPPED_SUBRESOURCE mp{};
-        const HRESULT hr = oMap(ctx, S.stage, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mp);
+        const HRESULT hr = OC(Map)(ctx, S.stage, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mp);
         if (hr == DXGI_ERROR_WAS_STILL_DRAWING) continue;
         S.pending = false;
         if (FAILED(hr)) continue;
@@ -21311,14 +21394,14 @@ inline void SlOtherDraw(ID3D11DeviceContext* ctx) {
     if (g_slVsCascade && !t_inDlaa && IsGameCtx(ctx)) SlOnFwdDraw(ctx);
 }
 void STDMETHODCALLTYPE hkDrawInstanced(ID3D11DeviceContext* ctx, UINT vc, UINT ic, UINT sv, UINT si) {
-    SlOtherDraw(ctx); oDrawInstanced(ctx, vc, ic, sv, si);
+    SlOtherDraw(ctx); OC(DrawInstanced)(ctx, vc, ic, sv, si);
 }
-void STDMETHODCALLTYPE hkDrawAuto(ID3D11DeviceContext* ctx) { SlOtherDraw(ctx); oDrawAuto(ctx); }
+void STDMETHODCALLTYPE hkDrawAuto(ID3D11DeviceContext* ctx) { SlOtherDraw(ctx); OC(DrawAuto)(ctx); }
 void STDMETHODCALLTYPE hkDrawIndexedInstancedIndirect(ID3D11DeviceContext* ctx, ID3D11Buffer* a, UINT o) {
-    SlOtherDraw(ctx); oDrawIndexedInstancedIndirect(ctx, a, o);
+    SlOtherDraw(ctx); OC(DrawIndexedInstancedIndirect)(ctx, a, o);
 }
 void STDMETHODCALLTYPE hkDrawInstancedIndirect(ID3D11DeviceContext* ctx, ID3D11Buffer* a, UINT o) {
-    SlOtherDraw(ctx); oDrawInstancedIndirect(ctx, a, o);
+    SlOtherDraw(ctx); OC(DrawInstancedIndirect)(ctx, a, o);
 }
 std::atomic<bool>        g_didHooked{false};        // DrawIndexedInstanced hooked (instanced G-buffer draws recorded)
 bool                     g_didInstancedCfg = true;   // dlaa.ini mv_drawid_instanced (v0.10.0 phase 6b: default 1): replay
@@ -21632,10 +21715,10 @@ void FwdBatch(ID3D11DeviceContext* ctx, uint64_t pass, bool restoreTargets, int 
             bool inited = false;
             if (first) {
                 pq = GpuPerf::Begin(ctx, GpuPerf::kFwdInit);
-                oClearDSV(ctx, t.fwdDsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, 0);   // 0 = far (reversed-Z); the hook is bypassed
+                OC(ClearDSV)(ctx, t.fwdDsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, 0);   // 0 = far (reversed-Z); the hook is bypassed
                 if (t.fwdShift && t.fwdIdRtv) {
                     const FLOAT zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                    oClearRTV(ctx, t.fwdIdRtv.Get(), zero);
+                    OC(ClearRTV)(ctx, t.fwdIdRtv.Get(), zero);
                 }
                 t.fwdValid = true;
                 t.fwdDraws = 0;
@@ -22033,8 +22116,8 @@ void BiasBatch(ID3D11DeviceContext* ctx, uint64_t pass, int why) {
     if (!t.biasOpen) {                                    // the pass's first glow segment: its glow sum starts at 0
         const FLOAT zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         if (clip && g_biasClearView == 1) g_ctx1->ClearView(g_biasGlowRtv, zero, clip, 1);
-        else oClearRTV(ctx, g_biasGlowRtv, zero);
-        if (clip) oClearRTV(ctx, t.biasRtv.Get(), zero); // outside the clip the share pass writes nothing (pooled: old values)
+        else OC(ClearRTV)(ctx, g_biasGlowRtv, zero);
+        if (clip) OC(ClearRTV)(ctx, t.biasRtv.Get(), zero); // outside the clip the share pass writes nothing (pooled: old values)
         t.biasOpen = true;
     }
     int replayed[2] = { 0, 0 };
@@ -30391,7 +30474,7 @@ inline bool CensusGate(bool gameCtx, bool inDlaa) {
 
 void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* ctx, UINT ic, UINT inst, UINT si, INT bv, UINT sinst) {
     CPU_HOOK(kHkDrawIdxInst);                                 // phase 31 CPU profiler (cpu_prof.h)
-    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(oDrawIndexedInstanced(ctx, ic, inst, si, bv, sinst)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
+    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(OC(DrawIndexedInstanced)(ctx, ic, inst, si, bv, sinst)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
     const bool inDlaa = t_inDlaa;                         // phase 57: the TLS flag read once per call (see hkDrawIndexed)
     const bool waterEx = !inDlaa && IsGameCtx(ctx) && WaterOnDrawBegin(ctx);   // phase 97 (as hkDrawIndexed)
     if (g_slPending && !inDlaa && IsGameCtx(ctx)) SlOnSliceDraw(ctx);   // phase 103: the first draw of a cascade slice pairs it
@@ -30419,7 +30502,7 @@ void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* ctx, UINT ic,
         CensusRun::Before(ctx, ca, ctok);
     }
     const bool prTwin = !inDlaa && IsGameCtx(ctx) && PrOnDrawBegin(ctx);   // phase 109a (as hkDrawIndexed)
-    CPU_ORIG(oDrawIndexedInstanced(ctx, ic, inst, si, bv, sinst));
+    CPU_ORIG(OC(DrawIndexedInstanced)(ctx, ic, inst, si, bv, sinst));
     if (prTwin) PrOnDrawEnd(ctx);
     if (ctok.q >= 0) CensusRun::AfterDraw(ctx, ctok);
     if (solidGs) {
@@ -30431,9 +30514,9 @@ void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* ctx, UINT ic,
             g_nextFwdGsKind = 0;
         }
     }
-    if (ctok.probe >= 0) CensusRun::Probe(ctx, ctok, [&] { oDrawIndexedInstanced(ctx, ic, inst, si, bv, sinst); });   // phase 113b
-    if (ctok.tint >= 0) CensusRun::Tint(ctx, ctok, [&] { oDrawIndexedInstanced(ctx, ic, inst, si, bv, sinst); });   // phase 108
-    if (waterEx) WaterOnDrawEnd(ctx, [&] { oDrawIndexedInstanced(ctx, ic, inst, si, bv, sinst); });   // phase 97
+    if (ctok.probe >= 0) CensusRun::Probe(ctx, ctok, [&] { OC(DrawIndexedInstanced)(ctx, ic, inst, si, bv, sinst); });   // phase 113b
+    if (ctok.tint >= 0) CensusRun::Tint(ctx, ctok, [&] { OC(DrawIndexedInstanced)(ctx, ic, inst, si, bv, sinst); });   // phase 108
+    if (waterEx) WaterOnDrawEnd(ctx, [&] { OC(DrawIndexedInstanced)(ctx, ic, inst, si, bv, sinst); });   // phase 97
 }
 #endif
 
@@ -30616,7 +30699,7 @@ uint8_t PowerLineStamp(ID3D11DeviceContext* ctx) {
 // ---- v0.10.0 PER-DRAW MOTION VECTORS (mv_objects = 2, the default) --------------------------------------------------
 void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, UINT startIndex, INT baseVertex) {
     CPU_HOOK(kHkDrawIndexed);                                 // phase 31 CPU profiler (cpu_prof.h)
-    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(oDrawIndexed(ctx, indexCount, startIndex, baseVertex)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
+    if (Ofxr::FromOfxr(_ReturnAddress())) { Ofxr::NotePassed(); CPU_ORIG(OC(DrawIndexed)(ctx, indexCount, startIndex, baseVertex)); return; }   // v0.10.0 OFXR Bridge: the layer's own D3D11 work on the game context is not ours to track
     // phase 57 (perf): t_inDlaa (a TLS lookup per read) read ONCE per call. Behaviour-neutral: every scope of the mod's own work that
     // a callee below opens closes again before it returns (all t_inDlaa = true / false pairs and the `was` save / restore pairs in
     // this file), so a flag that is false here is false at every later test, and a true one skips all of them either way.
@@ -30730,7 +30813,7 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, 
     if (g_ptBoundIdx >= 0 && !inDlaa && IsGameCtx(ctx)) { pvMenuIdx = g_ptBoundIdx; PreviewFlush(ctx, pvMenuIdx); }
     // v0.9.0: a tagged draw writes its id into the stencil upper nibble (the twin with ref id << 4 for this one draw)
     const bool objTag = objSlot && g_objInScene && g_objCur && g_objCur->twin;
-    if (objTag) { oOMSetDepthStencilState(ctx, g_objCur->twin, ObjStaticRef() | ((UINT)objSlot << 4)); DidShadow::NoteDss(ctx, g_objCur->twin); }
+    if (objTag) { OC(OMSetDepthStencilState)(ctx, g_objCur->twin, ObjStaticRef() | ((UINT)objSlot << 4)); DidShadow::NoteDss(ctx, g_objCur->twin); }
 #endif
     // v0.10.0 phase 11 LOD bias scope: the sampler set this draw needs (solid / see-through blend state)
     if (gameCtx && !inDlaa && g_lodPerDraw.load(std::memory_order_relaxed)) LodOnDraw(ctx);
@@ -30751,7 +30834,7 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, 
     }
 #endif
     const bool prTwin = gameCtx && !inDlaa && PrOnDrawBegin(ctx);   // phase 109a: a pixel reader under the overscan -> its twin
-    CPU_ORIG(oDrawIndexed(ctx, indexCount, startIndex, baseVertex));
+    CPU_ORIG(OC(DrawIndexed)(ctx, indexCount, startIndex, baseVertex));
     if (prTwin) PrOnDrawEnd(ctx);                         // (before anything below reads the PS back)
 #ifdef WITH_DLAA
     if (ctok.q >= 0) CensusRun::AfterDraw(ctx, ctok);
@@ -30765,7 +30848,7 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, 
         DidFwdOnDraw(ctx, indexCount, startIndex, baseVertex);
         g_nextFwdGsKind = 0;
     }
-    if (objTag) { oOMSetDepthStencilState(ctx, g_objCur->twin, ObjStaticRef()); DidShadow::NoteDss(ctx, g_objCur->twin); }   // back to the static ref
+    if (objTag) { OC(OMSetDepthStencilState)(ctx, g_objCur->twin, ObjStaticRef()); DidShadow::NoteDss(ctx, g_objCur->twin); }   // back to the static ref
     if (pvMenuIdx >= 0 && !inDlaa) MenuDrawPreview(ctx, pvMenuIdx, 'a');      // v0.10.0 phase 15 (VR menu-screen eye)
     // v0.9.0 r5: a world FORWARD-pass draw (1 RTV RGBA16F + scene DSV, not the G-buffer) -> forward depth re-draw
     FwdDrawStates fst;                                    // phase 57: its depth-stencil / blend state, fetched once (released here)
@@ -30780,12 +30863,12 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, 
     // phase 49: an additive glow draw of the main forward binding -> the pass's glow record (GLOW BIAS MASK)
     if (gameCtx && g_jitterPass && !g_gbufPass && !inDlaa && g_fwdBound && BiasLive()) BiasOnDraw(ctx, indexCount, startIndex, baseVertex, fst);
     // phase 113b: the census jitter probe of a thin candidate's draw (depth-only re-draws into the mod's stencil; state restored)
-    if (ctok.probe >= 0) CensusRun::Probe(ctx, ctok, [&] { oDrawIndexed(ctx, indexCount, startIndex, baseVertex); });
+    if (ctok.probe >= 0) CensusRun::Probe(ctx, ctok, [&] { OC(DrawIndexed)(ctx, indexCount, startIndex, baseVertex); });
     // phase 108: the census tint re-draw (view on / the dump picture), with the game's state back and the draw's own viewport
-    if (ctok.tint >= 0) CensusRun::Tint(ctx, ctok, [&] { oDrawIndexed(ctx, indexCount, startIndex, baseVertex); });
+    if (ctok.tint >= 0) CensusRun::Tint(ctx, ctok, [&] { OC(DrawIndexed)(ctx, indexCount, startIndex, baseVertex); });
 #endif
     // phase 97: the far column / row a negative shift lost (game viewport, scissored), then the pass's overscan viewport again
-    if (waterEx) WaterOnDrawEnd(ctx, [&] { oDrawIndexed(ctx, indexCount, startIndex, baseVertex); });
+    if (waterEx) WaterOnDrawEnd(ctx, [&] { OC(DrawIndexed)(ctx, indexCount, startIndex, baseVertex); });
 }
 
 // ---- v0.6.2 game render context (hkPresent, depth 0) -------------------------------------------------------------
@@ -32954,23 +33037,23 @@ PSSetConstantBuffers1_t  oPSSetConstantBuffers1 = nullptr;
 
 void STDMETHODCALLTYPE hkIASetInputLayout(ID3D11DeviceContext* ctx, ID3D11InputLayout* il) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oIASetInputLayout(ctx, il));
+    CPU_ORIG(OC(IASetInputLayout)(ctx, il));
     DidShadow::NoteIl(ctx, il);
 }
 void STDMETHODCALLTYPE hkIASetVertexBuffers(ID3D11DeviceContext* ctx, UINT start, UINT num, ID3D11Buffer* const* vb,
                                             const UINT* strides, const UINT* offs) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oIASetVertexBuffers(ctx, start, num, vb, strides, offs));
+    CPU_ORIG(OC(IASetVertexBuffers)(ctx, start, num, vb, strides, offs));
     DidShadow::NoteVb(ctx, start, num, vb, strides, offs);
 }
 void STDMETHODCALLTYPE hkIASetIndexBuffer(ID3D11DeviceContext* ctx, ID3D11Buffer* ib, DXGI_FORMAT fmt, UINT off) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oIASetIndexBuffer(ctx, ib, fmt, off));
+    CPU_ORIG(OC(IASetIndexBuffer)(ctx, ib, fmt, off));
     DidShadow::NoteIb(ctx, ib, fmt, off);
 }
 void STDMETHODCALLTYPE hkVSSetShader(ID3D11DeviceContext* ctx, ID3D11VertexShader* vs, ID3D11ClassInstance* const* ci, UINT n) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oVSSetShader(ctx, vs, ci, n));
+    CPU_ORIG(OC(VSSetShader)(ctx, vs, ci, n));
     DidShadow::NoteVs(ctx, vs);
     if (g_slOn && IsGameCtx(ctx)) SlNoteVsSet(vs);        // phase 103: a forward cascade reader bound?
     // phase 108: the census pairs without a VSGetShader per draw. Phase 112r: only while the census is on (one plain bool first: the
@@ -32979,40 +33062,40 @@ void STDMETHODCALLTYPE hkVSSetShader(ID3D11DeviceContext* ctx, ID3D11VertexShade
 }
 void STDMETHODCALLTYPE hkVSSetConstantBuffers(ID3D11DeviceContext* ctx, UINT start, UINT num, ID3D11Buffer* const* cb) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oVSSetConstantBuffers(ctx, start, num, cb));
+    CPU_ORIG(OC(VSSetConstantBuffers)(ctx, start, num, cb));
     DidShadow::NoteCb(ctx, start, num, cb, nullptr, nullptr, true);
 }
 void STDMETHODCALLTYPE hkVSSetConstantBuffers1(ID3D11DeviceContext1* ctx, UINT start, UINT num, ID3D11Buffer* const* cb,
                                                const UINT* first, const UINT* count) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oVSSetConstantBuffers1(ctx, start, num, cb, first, count));
+    CPU_ORIG(OC(VSSetConstantBuffers1)(ctx, start, num, cb, first, count));
     DidShadow::NoteCb(static_cast<ID3D11DeviceContext*>(ctx), start, num, cb, first, count, false);
 }
 void STDMETHODCALLTYPE hkVSSetSamplers(ID3D11DeviceContext* ctx, UINT start, UINT num, ID3D11SamplerState* const* smp) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oVSSetSamplers(ctx, start, num, smp));
+    CPU_ORIG(OC(VSSetSamplers)(ctx, start, num, smp));
     DidShadow::NoteSmp(ctx, start, num, smp);
 }
 void STDMETHODCALLTYPE hkRSSetState(ID3D11DeviceContext* ctx, ID3D11RasterizerState* rs) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oRSSetState(ctx, rs));
+    CPU_ORIG(OC(RSSetState)(ctx, rs));
     DidShadow::NoteRs(ctx, rs);
 }
 // phase 93 (did_shadow_ps): the PS cbuffer Set calls for the DidShadow PS / OM bank (installed only with it; pass-through + Note)
 void STDMETHODCALLTYPE hkPSSetConstantBuffers(ID3D11DeviceContext* ctx, UINT start, UINT num, ID3D11Buffer* const* cb) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oPSSetConstantBuffers(ctx, start, num, cb));
+    CPU_ORIG(OC(PSSetConstantBuffers)(ctx, start, num, cb));
     DidShadow::NotePsCb(ctx, start, num, cb, nullptr, nullptr, true);
 }
 void STDMETHODCALLTYPE hkPSSetConstantBuffers1(ID3D11DeviceContext1* ctx, UINT start, UINT num, ID3D11Buffer* const* cb,
                                                const UINT* first, const UINT* count) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oPSSetConstantBuffers1(ctx, start, num, cb, first, count));
+    CPU_ORIG(OC(PSSetConstantBuffers1)(ctx, start, num, cb, first, count));
     DidShadow::NotePsCb(static_cast<ID3D11DeviceContext*>(ctx), start, num, cb, first, count, false);
 }
 void STDMETHODCALLTYPE hkClearState(ID3D11DeviceContext* ctx) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oClearState(ctx));
+    CPU_ORIG(OC(ClearState)(ctx));
     if (!t_inDlaa && IsGameCtx(ctx)) { g_prPsStale = true; g_omColorless = false; }   // phase 109r: no PS bound now (the twin swap waits
                                                           //   for the next PSSetShader); 112r: the bind is unknown (Cutout looks again)
     DidShadow::Invalidate(ctx, DidShadow::kKClearState);
@@ -33020,7 +33103,7 @@ void STDMETHODCALLTYPE hkClearState(ID3D11DeviceContext* ctx) {
 }
 void STDMETHODCALLTYPE hkExecuteCommandList(ID3D11DeviceContext* ctx, ID3D11CommandList* cl, BOOL restore) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oExecuteCommandList(ctx, cl, restore));
+    CPU_ORIG(OC(ExecuteCommandList)(ctx, cl, restore));
     if (!t_inDlaa && IsGameCtx(ctx)) { g_prPsStale = true; g_omColorless = false; }   // phase 109r: (restore or not: the list's binds
                                                           //   were not seen); 112r: as ClearState
     DidShadow::Invalidate(ctx, DidShadow::kKExecCmd);
@@ -33028,7 +33111,7 @@ void STDMETHODCALLTYPE hkExecuteCommandList(ID3D11DeviceContext* ctx, ID3D11Comm
 }
 void STDMETHODCALLTYPE hkSwapDeviceContextState(ID3D11DeviceContext1* ctx, ID3DDeviceContextState* st, ID3DDeviceContextState** prev) {
     CPU_HOOK_COUNT(kHkStateSet);
-    CPU_ORIG(oSwapDeviceContextState(ctx, st, prev));
+    CPU_ORIG(OC(SwapDeviceContextState)(ctx, st, prev));
     if (!t_inDlaa && IsGameCtx(static_cast<ID3D11DeviceContext*>(ctx))) { g_prPsStale = true; g_omColorless = false; }   // 109r / 112r
     DidShadow::Invalidate(static_cast<ID3D11DeviceContext*>(ctx), DidShadow::kKSwapState);
     CensusNoteVsSet((void*)~(uintptr_t)0);               // phase 108 (as ClearState)
@@ -33051,6 +33134,140 @@ bool HookFn(const char* name, void* target, void* hook, void** orig) {
     Log("%s hook installed (MinHook) target=%s hook=%p", name, where, hook);
     return true;
 }
+
+#ifdef WITH_DLAA
+// Phase 126 (issue #43): detour every LOCKING variant of the context methods hooked above. A throwaway device switched to protection
+// shows them (the bodies are d3d11.dll code shared by every device): its vtable just after SetMultithreadProtected(TRUE), after a
+// Flush and after a draw + Flush (probe4: the Amortized variants d3d11 swaps in), up to kMtVar distinct ones per method. A variant is
+// hooked only when the method's plain hook is in and no plain-state entry (any slot) or other slot's variant shares its address (a
+// folded body would run our hook for another method). g_mtKnown keeps them for the Present check (an unknown entry in a protected
+// game context is logged once: a d3d11 build with more variants).
+constexpr int kMtVar = 4;
+constexpr int kMtSlots = 144;                            // ID3D11DeviceContext1: 0..143
+struct MtSlotHook { const char* name; int slot; const void* plainOrig; void* fn[kMtVar]; void** tramp[kMtVar]; };
+const void* g_mtKnown[kMtSlots][kMtVar + 1] = {};        // [slot][0] = plain entry, [1..] = the variants (Present check)
+bool g_mtSlotOn[kMtSlots] = {};
+void InstallMtHooks() {
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    D3D_FEATURE_LEVEL fl{};
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+    ID3D11Multithread* mt = nullptr;
+    ID3D11DeviceContext1* ctx1 = nullptr;
+    if (FAILED(hr) || !ctx || FAILED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1)) || !ctx1 ||
+        FAILED(dev->QueryInterface(__uuidof(ID3D11Multithread), (void**)&mt)) || !mt) {
+        LogWarn("multithread hooks (phase 126): no throwaway device (hr=0x%lx) -- with a multithread-protected game device "
+                "(VectorXR Frame Generation) the mod sees no draws", hr);
+        if (mt) mt->Release();
+        if (ctx1) ctx1->Release();
+        if (ctx) ctx->Release();
+        if (dev) dev->Release();
+        return;
+    }
+    // the plain states (every entry the unprotected context uses: plain, after a flush, after a draw) -- never hooked as a variant
+    const void* plainSt[3][kMtSlots];
+    const void* lockSt[3][kMtSlots];
+    auto read = [&](const void** out) { void** v = *reinterpret_cast<void***>(ctx1); for (int i = 0; i < kMtSlots; ++i) out[i] = v[i]; };
+    // the throwaway context's own calls go through OUR hooks (installed above): t_inDlaa keeps them pass-through
+    {
+        const bool prevIn = t_inDlaa;
+        t_inDlaa.Quiet(true);
+        read(plainSt[0]);
+        ctx->Flush(); read(plainSt[1]);
+        ctx->Draw(3, 0); ctx->Flush(); ctx->Draw(3, 0); read(plainSt[2]);
+        ctx->ClearState(); ctx->Flush();
+        mt->SetMultithreadProtected(TRUE);
+        read(lockSt[0]);
+        ctx->Flush(); read(lockSt[1]);
+        ctx->Draw(3, 0); read(lockSt[2]);
+        ctx->ClearState(); ctx->Flush();
+        mt->SetMultithreadProtected(FALSE);
+        t_inDlaa.Quiet(prevIn);
+    }
+#define MT_V(X, I) reinterpret_cast<void*>(&MtThunk<&hk##X, &o##X, I>::Fn), &MtThunk<&hk##X, &o##X, I>::tramp
+#define MT_E(X, slot) { #X, slot, reinterpret_cast<const void*>(o##X), \
+        { reinterpret_cast<void*>(&MtThunk<&hk##X, &o##X, 0>::Fn), reinterpret_cast<void*>(&MtThunk<&hk##X, &o##X, 1>::Fn), \
+          reinterpret_cast<void*>(&MtThunk<&hk##X, &o##X, 2>::Fn), reinterpret_cast<void*>(&MtThunk<&hk##X, &o##X, 3>::Fn) }, \
+        { &MtThunk<&hk##X, &o##X, 0>::tramp, &MtThunk<&hk##X, &o##X, 1>::tramp, &MtThunk<&hk##X, &o##X, 2>::tramp, \
+          &MtThunk<&hk##X, &o##X, 3>::tramp } }
+    const MtSlotHook list[] = {
+        MT_E(PSSetShader, 9), MT_E(PSSetSamplers, 10), MT_E(DrawIndexed, 12), MT_E(Draw, 13), MT_E(Map, 14), MT_E(Unmap, 15),
+        MT_E(PSSetConstantBuffers, 16), MT_E(VSSetConstantBuffers, 7), MT_E(VSSetShader, 11), MT_E(IASetInputLayout, 17),
+        MT_E(IASetVertexBuffers, 18), MT_E(IASetIndexBuffer, 19), MT_E(DrawIndexedInstanced, 20), MT_E(DrawInstanced, 21),
+        MT_E(VSSetSamplers, 26), MT_E(OMSetRenderTargets, 33), MT_E(OMSetBlendState, 35), MT_E(OMSetDepthStencilState, 36),
+        MT_E(DrawAuto, 38), MT_E(DrawIndexedInstancedIndirect, 39), MT_E(DrawInstancedIndirect, 40), MT_E(Dispatch, 41),
+        MT_E(RSSetState, 43), MT_E(RSSetViewports, 44), MT_E(RSSetScissorRects, 45), MT_E(CopySubresourceRegion, 46),
+        MT_E(CopyResource, 47), MT_E(UpdateSubresource, 48), MT_E(ClearRTV, 50), MT_E(ClearDSV, 53),
+        MT_E(ResolveSubresource, 57), MT_E(ExecuteCommandList, 58), MT_E(ClearState, 110), MT_E(CopySubresourceRegion1, 115),
+        MT_E(UpdateSubresource1, 116), MT_E(DiscardResource, 117), MT_E(DiscardView, 118), MT_E(VSSetConstantBuffers1, 119),
+        MT_E(PSSetConstantBuffers1, 123), MT_E(SwapDeviceContextState, 131), MT_E(DiscardView1, 133),
+    };
+#undef MT_E
+#undef MT_V
+    auto isPlain = [&](const void* t) {
+        for (int k = 0; k < 3; ++k) for (int j = 0; j < kMtSlots; ++j) if (plainSt[k][j] == t) return true;
+        return false;
+    };
+    auto otherSlotUses = [&](const void* t, int slot) {
+        for (int k = 0; k < 3; ++k) for (int j = 0; j < kMtSlots; ++j) if (j != slot && lockSt[k][j] == t) return true;
+        return false;
+    };
+    int hooked = 0, skipped = 0, methods = 0;
+    char detail[1024] = {};
+    size_t dl = 0;
+    for (const MtSlotHook& e : list) {
+        if (!e.plainOrig) continue;                      // its plain hook is not installed (feature off / failed)
+        const int s = e.slot;
+        g_mtKnown[s][0] = plainSt[0][s];
+        int nv = 0;
+        for (int k = 0; k < 3; ++k) {
+            const void* t = lockSt[k][s];
+            bool dup = false;
+            for (int i = 0; i < nv; ++i) dup = dup || g_mtKnown[s][1 + i] == t;
+            if (dup || isPlain(t)) continue;
+            if (otherSlotUses(t, s) || nv >= kMtVar) {
+                ++skipped;
+                LogWarn("multithread hooks (phase 126): %s variant %s -- not hooked", e.name,
+                        nv >= kMtVar ? "over the limit" : "shared with another method");
+                continue;
+            }
+            char nm[64];
+            snprintf(nm, sizeof(nm), "%s (multithread %d)", e.name, nv);
+            if (HookFn(nm, const_cast<void*>(t), e.fn[nv], e.tramp[nv])) {
+                g_mtKnown[s][1 + nv] = t;
+                ++nv;
+                ++hooked;
+            } else ++skipped;
+        }
+        if (nv) { ++methods; g_mtSlotOn[s] = true; }
+        if (dl + 24 < sizeof(detail)) dl += snprintf(detail + dl, sizeof(detail) - dl, "%s%s %d", dl ? ", " : "", e.name, nv);
+    }
+    Log("multithread hooks (phase 126): %d locking variants of %d methods hooked, %d skipped (per method: %s) -- a game device with "
+        "multithread protection on (VectorXR Frame Generation's bridge) now reaches the mod's hooks", hooked, methods, skipped, detail);
+    mt->Release();
+    ctx1->Release();
+    ctx->Release();
+    dev->Release();
+}
+// Phase 126: once a second while a locking variant is live -- an entry of a hooked method in the game context that is neither the
+// plain one nor a hooked variant means calls the hooks miss (a d3d11 build with more variants): logged once per method.
+void MtCheckCtx(ID3D11DeviceContext* ctx) {
+    static bool s_logged[kMtSlots] = {};
+    if (!ctx || !g_mtSeen.load(std::memory_order_relaxed)) return;
+    void** v = *reinterpret_cast<void***>(ctx);
+    for (int s = 0; s < kMtSlots; ++s) {
+        if (!g_mtSlotOn[s] || s_logged[s]) continue;
+        const void* t = v[s];
+        bool known = false;
+        for (int i = 0; i <= kMtVar && !known; ++i) known = g_mtKnown[s][i] == t;
+        if (known) continue;
+        s_logged[s] = true;
+        char where[MAX_PATH + 32];
+        DescribeAddr(const_cast<void*>(t), where, sizeof(where));
+        LogWarn("multithread hooks (phase 126): context slot %d holds an unknown entry %s -- its calls may bypass the hooks", s, where);
+    }
+}
+#endif
 
 DWORD WINAPI SetupThread(LPVOID) {
 #ifdef WITH_DLAA
@@ -33179,39 +33396,39 @@ DWORD WINAPI SetupThread(LPVOID) {
                reinterpret_cast<void**>(&oPresent));
         // ID3D11DeviceContext vtable: DrawIndexed = 12, Draw = 13, OMSetRenderTargets = 33, RSSetViewports = 44.
         void** cvtbl = *reinterpret_cast<void***>(ctx);
-        HookFn("OMSetRenderTargets", cvtbl[33], reinterpret_cast<void*>(&hkOMSetRenderTargets),
+        HookFn("OMSetRenderTargets", cvtbl[33], PT(OMSetRenderTargets),
                reinterpret_cast<void**>(&oOMSetRenderTargets));
-        const bool vpHooked = HookFn("RSSetViewports", cvtbl[44], reinterpret_cast<void*>(&hkRSSetViewports),
+        const bool vpHooked = HookFn("RSSetViewports", cvtbl[44], PT(RSSetViewports),
                                      reinterpret_cast<void**>(&oRSSetViewports));
-        const bool diHooked = HookFn("DrawIndexed", cvtbl[12], reinterpret_cast<void*>(&hkDrawIndexed),
+        const bool diHooked = HookFn("DrawIndexed", cvtbl[12], PT(DrawIndexed),
                                      reinterpret_cast<void**>(&oDrawIndexed));
         // v0.9.0 texture LOD bias: PSSetSamplers = 10. g_lodHooked gates every use of oPSSetSamplers (LodFrameUpdate).
-        if (HookFn("PSSetSamplers", cvtbl[10], reinterpret_cast<void*>(&hkPSSetSamplers),
+        if (HookFn("PSSetSamplers", cvtbl[10], PT(PSSetSamplers),
                    reinterpret_cast<void**>(&oPSSetSamplers)))
             g_lodHooked.store(true, std::memory_order_release);
         // v0.10.0 phase 11: OMSetBlendState = 35 (tex_lod_bias_scope / tex_aniso_scope = solid: the per-draw blend state).
-        if (HookFn("OMSetBlendState", cvtbl[35], reinterpret_cast<void*>(&hkOMSetBlendState),
+        if (HookFn("OMSetBlendState", cvtbl[35], PT(OMSetBlendState),
                    reinterpret_cast<void**>(&oOMSetBlendState)))
             g_lodBlendHooked.store(true, std::memory_order_release);
         // v0.10.0 phase 12: PSSetShader = 9 (the cut-out rule needs both PS hooks; without them: the phase-11 blend rule).
-        if (psCreateHooked && HookFn("PSSetShader", cvtbl[9], reinterpret_cast<void*>(&hkPSSetShader),
+        if (psCreateHooked && HookFn("PSSetShader", cvtbl[9], PT(PSSetShader),
                                      reinterpret_cast<void**>(&oPSSetShader)))
             g_lodPsHooked.store(true, std::memory_order_release);
 #ifdef WITH_DLAA
         // v0.9.0 per-object MVs: OMSetDepthStencilState = 36 (stencil-id twins), Map = 14 (ring discard inside the pass).
         // g_objHooked gates the feature (both originals valid).
         {
-            const bool a = HookFn("OMSetDepthStencilState", cvtbl[36], reinterpret_cast<void*>(&hkOMSetDepthStencilState),
+            const bool a = HookFn("OMSetDepthStencilState", cvtbl[36], PT(OMSetDepthStencilState),
                                   reinterpret_cast<void**>(&oOMSetDepthStencilState));
-            const bool b = HookFn("Map", cvtbl[14], reinterpret_cast<void*>(&hkMap), reinterpret_cast<void**>(&oMap));
+            const bool b = HookFn("Map", cvtbl[14], PT(Map), reinterpret_cast<void**>(&oMap));
             if (a && b) g_objHooked.store(true, std::memory_order_release);
             // phase 82: Unmap = 15 (game_taa: the TAA resolve's constants are copied at the game's Unmap)
-            if (b && HookFn("Unmap", cvtbl[15], reinterpret_cast<void*>(&hkUnmap), reinterpret_cast<void**>(&oUnmap)))
+            if (b && HookFn("Unmap", cvtbl[15], PT(Unmap), reinterpret_cast<void**>(&oUnmap)))
                 g_taaUnmapHooked = true;
         }
         // v0.10.0 per-draw MVs: DrawIndexedInstanced = 20 (instanced G-buffer draws are recorded; without the hook they
         // simply keep the camera motion vector)
-        if (HookFn("DrawIndexedInstanced", cvtbl[20], reinterpret_cast<void*>(&hkDrawIndexedInstanced),
+        if (HookFn("DrawIndexedInstanced", cvtbl[20], PT(DrawIndexedInstanced),
                    reinterpret_cast<void**>(&oDrawIndexedInstanced)))
             g_didHooked.store(true, std::memory_order_release);
         // phase 103 (review fix): every other draw call. Without all of them (or without DrawIndexedInstanced) the lock is switched
@@ -33220,11 +33437,11 @@ DWORD WINAPI SetupThread(LPVOID) {
         // two flags that stay false without the lock)
         {
             bool ok = g_didHooked.load(std::memory_order_acquire);
-            ok = ok && HookFn("DrawInstanced", cvtbl[21], reinterpret_cast<void*>(&hkDrawInstanced), reinterpret_cast<void**>(&oDrawInstanced));
-            ok = ok && HookFn("DrawAuto", cvtbl[38], reinterpret_cast<void*>(&hkDrawAuto), reinterpret_cast<void**>(&oDrawAuto));
-            ok = ok && HookFn("DrawIndexedInstancedIndirect", cvtbl[39], reinterpret_cast<void*>(&hkDrawIndexedInstancedIndirect),
+            ok = ok && HookFn("DrawInstanced", cvtbl[21], PT(DrawInstanced), reinterpret_cast<void**>(&oDrawInstanced));
+            ok = ok && HookFn("DrawAuto", cvtbl[38], PT(DrawAuto), reinterpret_cast<void**>(&oDrawAuto));
+            ok = ok && HookFn("DrawIndexedInstancedIndirect", cvtbl[39], PT(DrawIndexedInstancedIndirect),
                               reinterpret_cast<void**>(&oDrawIndexedInstancedIndirect));
-            ok = ok && HookFn("DrawInstancedIndirect", cvtbl[40], reinterpret_cast<void*>(&hkDrawInstancedIndirect),
+            ok = ok && HookFn("DrawInstancedIndirect", cvtbl[40], PT(DrawInstancedIndirect),
                               reinterpret_cast<void**>(&oDrawInstancedIndirect));
             g_slDrawHooksOk = ok;
             if (!ok) {
@@ -33235,40 +33452,40 @@ DWORD WINAPI SetupThread(LPVOID) {
         }
 #endif
         // v0.4.3 trace-only hooks (log-only, pass through).
-        HookFn("Dispatch", cvtbl[41], reinterpret_cast<void*>(&hkDispatch),
+        HookFn("Dispatch", cvtbl[41], PT(Dispatch),
                reinterpret_cast<void**>(&oDispatch));
-        HookFn("CopySubresourceRegion", cvtbl[46], reinterpret_cast<void*>(&hkCopySubresourceRegion),
+        HookFn("CopySubresourceRegion", cvtbl[46], PT(CopySubresourceRegion),
                reinterpret_cast<void**>(&oCopySubresourceRegion));
-        HookFn("CopyResource", cvtbl[47], reinterpret_cast<void*>(&hkCopyResource),
+        HookFn("CopyResource", cvtbl[47], PT(CopyResource),
                reinterpret_cast<void**>(&oCopyResource));
         // phase 77: UpdateSubresource = 48 (the game uploads with UpdateSubresource1; this one the same way, for safety)
-        HookFn("UpdateSubresource", cvtbl[48], reinterpret_cast<void*>(&hkUpdateSubresource),
+        HookFn("UpdateSubresource", cvtbl[48], PT(UpdateSubresource),
                reinterpret_cast<void**>(&oUpdateSubresource));
-        HookFn("ClearRenderTargetView", cvtbl[50], reinterpret_cast<void*>(&hkClearRTV),
+        HookFn("ClearRenderTargetView", cvtbl[50], PT(ClearRTV),
                reinterpret_cast<void**>(&oClearRTV));
-        HookFn("ClearDepthStencilView", cvtbl[53], reinterpret_cast<void*>(&hkClearDSV),
+        HookFn("ClearDepthStencilView", cvtbl[53], PT(ClearDSV),
                reinterpret_cast<void**>(&oClearDSV));
-        HookFn("ResolveSubresource", cvtbl[57], reinterpret_cast<void*>(&hkResolveSubresource),
+        HookFn("ResolveSubresource", cvtbl[57], PT(ResolveSubresource),
                reinterpret_cast<void**>(&oResolveSubresource));
         ID3D11DeviceContext1* ctx1 = nullptr;
         if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1)) && ctx1) {
             void** c1vtbl = *reinterpret_cast<void***>(ctx1);   // ID3D11DeviceContext1: CopySubresourceRegion1 = 115
-            HookFn("CopySubresourceRegion1", c1vtbl[115], reinterpret_cast<void*>(&hkCopySubresourceRegion1),
+            HookFn("CopySubresourceRegion1", c1vtbl[115], PT(CopySubresourceRegion1),
                    reinterpret_cast<void**>(&oCopySubresourceRegion1));
             // phase 77 cut-out alpha mips: UpdateSubresource1 = 116, the game's texture upload (+ the level-4 upload-format
             // counts). Installed always: with cutout_mips = 0 and log_level < 4 the hook only passes through.
-            HookFn("UpdateSubresource1", c1vtbl[116], reinterpret_cast<void*>(&hkUpdateSubresource1),
+            HookFn("UpdateSubresource1", c1vtbl[116], PT(UpdateSubresource1),
                    reinterpret_cast<void**>(&oUpdateSubresource1));
             // v0.5.3 (indices from d3d11_1.h ID3D11DeviceContext1Vtbl): DiscardResource 117, DiscardView 118, DiscardView1 133.
-            HookFn("DiscardResource", c1vtbl[117], reinterpret_cast<void*>(&hkDiscardResource),
+            HookFn("DiscardResource", c1vtbl[117], PT(DiscardResource),
                    reinterpret_cast<void**>(&oDiscardResource));
-            HookFn("DiscardView", c1vtbl[118], reinterpret_cast<void*>(&hkDiscardView),
+            HookFn("DiscardView", c1vtbl[118], PT(DiscardView),
                    reinterpret_cast<void**>(&oDiscardView));
-            HookFn("DiscardView1", c1vtbl[133], reinterpret_cast<void*>(&hkDiscardView1),
+            HookFn("DiscardView1", c1vtbl[133], PT(DiscardView1),
                    reinterpret_cast<void**>(&oDiscardView1));
             ctx1->Release();
         } else LogErr("ID3D11DeviceContext1 unavailable on the dummy context: CopySubresourceRegion1 / Discard* not hooked");
-        HookFn("Draw", cvtbl[13], reinterpret_cast<void*>(&hkDraw),
+        HookFn("Draw", cvtbl[13], PT(Draw),
                reinterpret_cast<void**>(&oDraw));
 #ifdef WITH_DLAA
         // phase 35 SHADOWED INPUT STATE (dlaa.ini did_shadow, startup only): the IA / VS / RS Set calls Record copies + the
@@ -33297,24 +33514,24 @@ DWORD WINAPI SetupThread(LPVOID) {
                 ok = HookFn(name, t, fn, orig);
                 if (ok) { idx[n] = i; tgt[n] = t; ++n; }
             };
-            hook("VSSetConstantBuffers", 7, false, reinterpret_cast<void*>(&hkVSSetConstantBuffers),
+            hook("VSSetConstantBuffers", 7, false, PT(VSSetConstantBuffers),
                  reinterpret_cast<void**>(&oVSSetConstantBuffers));
-            hook("VSSetShader", 11, false, reinterpret_cast<void*>(&hkVSSetShader), reinterpret_cast<void**>(&oVSSetShader));
-            hook("IASetInputLayout", 17, false, reinterpret_cast<void*>(&hkIASetInputLayout), reinterpret_cast<void**>(&oIASetInputLayout));
+            hook("VSSetShader", 11, false, PT(VSSetShader), reinterpret_cast<void**>(&oVSSetShader));
+            hook("IASetInputLayout", 17, false, PT(IASetInputLayout), reinterpret_cast<void**>(&oIASetInputLayout));
             if (vbib) {
-                hook("IASetVertexBuffers", 18, false, reinterpret_cast<void*>(&hkIASetVertexBuffers),
+                hook("IASetVertexBuffers", 18, false, PT(IASetVertexBuffers),
                      reinterpret_cast<void**>(&oIASetVertexBuffers));
-                hook("IASetIndexBuffer", 19, false, reinterpret_cast<void*>(&hkIASetIndexBuffer),
+                hook("IASetIndexBuffer", 19, false, PT(IASetIndexBuffer),
                      reinterpret_cast<void**>(&oIASetIndexBuffer));
             }
-            hook("VSSetSamplers", 26, false, reinterpret_cast<void*>(&hkVSSetSamplers), reinterpret_cast<void**>(&oVSSetSamplers));
-            hook("RSSetState", 43, false, reinterpret_cast<void*>(&hkRSSetState), reinterpret_cast<void**>(&oRSSetState));
-            hook("ExecuteCommandList", 58, false, reinterpret_cast<void*>(&hkExecuteCommandList),
+            hook("VSSetSamplers", 26, false, PT(VSSetSamplers), reinterpret_cast<void**>(&oVSSetSamplers));
+            hook("RSSetState", 43, false, PT(RSSetState), reinterpret_cast<void**>(&oRSSetState));
+            hook("ExecuteCommandList", 58, false, PT(ExecuteCommandList),
                  reinterpret_cast<void**>(&oExecuteCommandList));
-            hook("ClearState", 110, false, reinterpret_cast<void*>(&hkClearState), reinterpret_cast<void**>(&oClearState));
-            hook("VSSetConstantBuffers1", 119, true, reinterpret_cast<void*>(&hkVSSetConstantBuffers1),
+            hook("ClearState", 110, false, PT(ClearState), reinterpret_cast<void**>(&oClearState));
+            hook("VSSetConstantBuffers1", 119, true, PT(VSSetConstantBuffers1),
                  reinterpret_cast<void**>(&oVSSetConstantBuffers1));
-            hook("SwapDeviceContextState", 131, true, reinterpret_cast<void*>(&hkSwapDeviceContextState),
+            hook("SwapDeviceContextState", 131, true, PT(SwapDeviceContextState),
                  reinterpret_cast<void**>(&oSwapDeviceContextState));
             if (sc1) sc1->Release();
             // phase 58b (perf round 2): the draw-id replay loop calls the installed ones among these through their trampolines
@@ -33353,9 +33570,9 @@ DWORD WINAPI SetupThread(LPVOID) {
                 ID3D11DeviceContext1* pc1 = nullptr;
                 psOk = SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&pc1)) && pc1;
                 void** pv1 = psOk ? *reinterpret_cast<void***>(pc1) : nullptr;
-                psOk = psOk && HookFn("PSSetConstantBuffers", cvtbl[16], reinterpret_cast<void*>(&hkPSSetConstantBuffers),
+                psOk = psOk && HookFn("PSSetConstantBuffers", cvtbl[16], PT(PSSetConstantBuffers),
                                       reinterpret_cast<void**>(&oPSSetConstantBuffers));
-                psOk = psOk && HookFn("PSSetConstantBuffers1", pv1[123], reinterpret_cast<void*>(&hkPSSetConstantBuffers1),
+                psOk = psOk && HookFn("PSSetConstantBuffers1", pv1[123], PT(PSSetConstantBuffers1),
                                       reinterpret_cast<void**>(&oPSSetConstantBuffers1));
                 if (psOk) {
                     const int vi[6] = { 9, 10, 16, 35, 36, 123 };
@@ -33369,7 +33586,7 @@ DWORD WINAPI SetupThread(LPVOID) {
             // both join the liveness targets (a foreign re-hook of either drops the shadow and the record reads the getters). Without
             // both the cache stays off (the getters per record, as before).
             bool rsOk = ok && oRSSetViewports != nullptr;
-            rsOk = rsOk && HookFn("RSSetScissorRects", cvtbl[45], reinterpret_cast<void*>(&hkRSSetScissorRects),
+            rsOk = rsOk && HookFn("RSSetScissorRects", cvtbl[45], PT(RSSetScissorRects),
                                   reinterpret_cast<void**>(&oRSSetScissorRects));
             if (ok) {
                 int allIdx[24] = {};
@@ -33427,6 +33644,7 @@ DWORD WINAPI SetupThread(LPVOID) {
         // with its invalidation hooks; the PS from hkPSSetShader, which the census needs)
         if (g_lodPsHooked.load(std::memory_order_acquire)) CensusStart(g_didShadowOn);
         else if (g_censusCfg) Log("census (phase 108): off -- the PSSetShader / CreatePixelShader hooks are not installed");
+        InstallMtHooks();                           // phase 126: the locking entries (issue #43)
 #endif
     }
 

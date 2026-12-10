@@ -1735,7 +1735,7 @@ template <class F> void Probe(ID3D11DeviceContext* ctx, const Tok& t, F&& redraw
     const bool ok = CensusProbe::Run(ctx, g_kit, 2, g_vpShifted ? g_vpShiftX : 0.0f, g_vpShifted ? g_vpShiftY : 0.0f, g_q[r.qSum].q,
                                      g_q[r.qAll].q, redraw,
                                      [ctx](CensusProbe::Kit& k) {   // phase 115r (P5): depth + stencil together = a fast clear (the probe never tests depth)
-                                         oClearDSV(ctx, k.dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0); });
+                                         OC(ClearDSV)(ctx, k.dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0); });
     t_inDlaa.Quiet(false);
     g_ticksProbe += __rdtsc() - t0;
     if (!ok) {                                            // (multisampled / no target / the stencil buffer could not be made)
@@ -1839,7 +1839,7 @@ MaskSlot* MaskNow(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* dsv, ID3D11R
             m.w = w; m.h = h;
         }
         const FLOAT zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        oClearRTV(ctx, m.rtv, zero);
+        OC(ClearRTV)(ctx, m.rtv, zero);
         m.pass = s;
         m.any = false;
     }
